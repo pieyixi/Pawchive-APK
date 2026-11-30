@@ -150,17 +150,30 @@ fun SettingsScreen(app: AppViewModel, dark: Boolean, toggle: () -> Unit, back: (
         if (account.username != null) TextButton(onClick = { logoutDialog = true }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("退出登录") }
         }
     }
-    if (logoutDialog) AlertDialog(onDismissRequest = { logoutDialog = false }, title = { Text("退出登录？") }, text = { Text("此设备上的登录会话将被清除。") }, confirmButton = { TextButton(onClick = { logoutDialog = false; app.action { app.repo.logout() } }) { Text("退出") } }, dismissButton = { TextButton(onClick = { logoutDialog = false }) { Text("取消") } })
+    if (logoutDialog) PawConfirmationDialog(
+        title = "退出登录？",
+        confirmLabel = "退出",
+        onDismiss = { logoutDialog = false },
+        onConfirm = {
+            logoutDialog = false
+            app.action { app.repo.logout() }
+        },
+    ) { Text("此设备上的登录会话将被清除。") }
 }
 @Composable
 fun TransferScreen(app: AppViewModel, coordinator: DownloadCoordinator, back: () -> Unit) {
     val transfers by app.transfers.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
     var confirmClear by remember { mutableStateOf(false) }
-    if (confirmClear) AlertDialog(onDismissRequest = { confirmClear = false }, title = { Text("清除下载记录？") },
-        text = { Text("保留已下载文件和正在进行的任务。") },
-        confirmButton = { TextButton(onClick = { confirmClear = false; app.action { app.repo.dao.clearDownloadRecords() } }) { Text("清除记录") } },
-        dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } })
+    if (confirmClear) PawConfirmationDialog(
+        title = "清除下载记录？",
+        confirmLabel = "清除记录",
+        onDismiss = { confirmClear = false },
+        onConfirm = {
+            confirmClear = false
+            app.action { app.repo.dao.clearDownloadRecords() }
+        },
+    ) { Text("保留已下载文件和正在进行的任务。") }
     Page("下载管理", back) {
         if (transfers.any { it.status !in setOf("queued", "running") }) TextButton(onClick = { confirmClear = true }, modifier = Modifier.align(Alignment.End)) { Text("清除已结束记录") }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(14.dp)) {

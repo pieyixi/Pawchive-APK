@@ -162,11 +162,25 @@ internal class AppUpdater(private val app: Application, private val scope: Corou
             textAlign = androidx.compose.ui.text.style.TextAlign.End, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
-    if (state.release != null) AlertDialog(onDismissRequest = { updater.dismiss() }, title = { Text("发现新版本 ${state.release!!.version}") },
-        text = { Column {
+    state.release?.let { release ->
+        PawConfirmationDialog(
+            title = "发现新版本 ${release.version}",
+            confirmLabel = if (state.ready != null) "安装更新" else "下载并安装",
+            onDismiss = { updater.dismiss() },
+            onConfirm = {
+                localError = null
+                state.ready?.let(::requestInstall) ?: updater.download()
+            },
+            cancelLabel = if (state.busy) "取消下载" else "稍后",
+            confirmEnabled = !state.busy,
+        ) {
             Text(localError ?: state.message)
-            if (state.busy) { Spacer(Modifier.height(12.dp)); state.progress?.let { LinearProgressIndicator(progress = { it }, modifier = Modifier.fillMaxWidth()) } ?: LinearProgressIndicator(Modifier.fillMaxWidth()) }
-        } },
-        confirmButton = { TextButton(enabled = !state.busy, onClick = { localError = null; state.ready?.let(::requestInstall) ?: updater.download() }) { Text(if (state.ready != null) "安装更新" else "下载并安装") } },
-        dismissButton = { TextButton(onClick = { updater.dismiss() }) { Text(if (state.busy) "取消下载" else "稍后") } })
+            if (state.busy) {
+                Spacer(Modifier.height(12.dp))
+                val progress = state.progress
+                if (progress != null) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                else LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+        }
+    }
 }

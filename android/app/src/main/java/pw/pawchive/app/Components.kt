@@ -124,10 +124,15 @@ private fun ConfirmedFollow(selected: Boolean, onClick: () -> Unit, width: Dp, h
 @Composable
 private fun FollowConfirmation(selected: Boolean, creatorName: String?, dismiss: () -> Unit, confirm: () -> Unit) {
     val action = if (selected) "取消关注" else "关注"
-    AlertDialog(onDismissRequest = dismiss, title = { Text("$action？") },
-        text = { Text(if (selected) "取消后，该作者将从我的关注中移除。" else "关注「$creatorName」后，可以在动态中查看更新。") },
-        confirmButton = { TextButton(onClick = confirm) { Text(action) } },
-        dismissButton = { TextButton(onClick = dismiss) { Text(if (selected) "保留关注" else "取消") } })
+    PawConfirmationDialog(
+        title = "$action？",
+        confirmLabel = action,
+        onDismiss = dismiss,
+        onConfirm = confirm,
+        cancelLabel = if (selected) "保留关注" else "取消",
+    ) {
+        Text(if (selected) "取消后，该作者将从我的关注中移除。" else "关注「$creatorName」后，可以在动态中查看更新。")
+    }
 }
 @Composable
 private fun ReferenceFollow(selected: Boolean, onClick: () -> Unit, width: Dp, height: Dp, radius: Dp, textSize: TextUnit, tag: String) {

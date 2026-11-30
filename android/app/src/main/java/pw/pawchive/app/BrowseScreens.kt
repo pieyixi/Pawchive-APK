@@ -12,7 +12,6 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.text.PlatformTextStyle
 import androidx.activity.compose.BackHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.*
@@ -41,7 +40,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,7 +56,8 @@ import pw.pawchive.data.*
 import pw.pawchive.media.PreviewImage
 
 @Composable
-fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) -> Unit, onMine: () -> Unit) {
+fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) -> Unit, onMine: () -> Unit,
+    onWorkSearch: (SearchFilters) -> Unit) {
     val blocked by app.blocked.collectAsStateWithLifecycle()
     val pager = rememberPagerState(initialPage = 1, pageCount = { 2 })
     val category = pager.currentPage
@@ -73,8 +72,10 @@ fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
     val imeInsets = WindowInsets.ime
     val imeHidden by remember(imeInsets, density) { derivedStateOf { imeInsets.getBottom(density) == 0 } }
     val panelOffset = with(density) { 12.dp.roundToPx() }
-    val inputStyle = TextStyle(fontSize = 13.sp, lineHeight = 20.sp, color = MaterialTheme.colorScheme.onSurface,
-        platformStyle = PlatformTextStyle(includeFontPadding = false))
+    val inputStyle = searchTextStyle()
+    LaunchedEffect(vm) {
+        if (category == 1 && vm.query.value.isNotBlank()) vm.query("")
+    }
     BackHandler(filtering) { filtering = false }
     val follows by app.follows.collectAsStateWithLifecycle()
     val focus = LocalFocusManager.current
@@ -90,23 +91,21 @@ fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Box(Modifier.size(48.dp).clickable { filtering = false; onMine() }, contentAlignment = Alignment.Center) { Avatar(null) }
-            BasicTextField(value = query, onValueChange = vm::query, modifier = Modifier.weight(1f).height(48.dp).testTag("home_search_input")
+            if (category == 1) {
+                Box(Modifier.weight(1f).height(48.dp).clickable { filtering = false; onWorkSearch(filters) },
+                    contentAlignment = Alignment.Center) {
+                    HomeSearchOutline("", "搜索作品", inputStyle) {}
+                }
+            } else BasicTextField(value = query, onValueChange = vm::query, modifier = Modifier.weight(1f).height(48.dp).testTag("home_search_input")
                     .pointerInput(Unit) {
                         awaitEachGesture { awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial); filtering = false; clearAfterIme = false }
                     }
                     .onFocusChanged { searchFocused = it.isFocused; if (it.isFocused) filtering = false }, singleLine = true,
                 textStyle = inputStyle, cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { clearAfterIme = true; keyboard?.hide(); vm.load(false, force = true) }),
-                decorationBox = { input -> Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
-                    Row(Modifier.fillMaxWidth().height(36.dp).testTag("home_search_outline").border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(18.dp)).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Outlined.Search, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Box(Modifier.weight(1f).height(36.dp).padding(horizontal = 8.dp), contentAlignment = Alignment.CenterStart) {
-                            if (query.isEmpty()) Text(if (category == 0) "搜索作者" else "搜索作品", style = inputStyle, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            input()
-                        }
-                        if (query.isNotEmpty()) IconButton(onClick = { vm.query("") }, modifier = Modifier.size(36.dp)) { Icon(Icons.Outlined.Close, "清空搜索", Modifier.size(18.dp)) }
-                    }
-                } })
+                decorationBox = { input ->
+                    HomeSearchOutline(query, "搜索作者", inputStyle, { vm.query("") }, input)
+                })
         }
         Box(Modifier.fillMaxWidth()) {
             Box(Modifier.align(Alignment.Center)) { PagerTabStrip(listOf("作者", "作品"), pager, beforeChange = { filtering = false; focus.clearFocus() }) }
@@ -122,13 +121,13 @@ fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
             val pageVm: HomeViewModel = viewModel(key = "home-page-$page", factory = vmFactory { HomeViewModel(app.repo, it, page) })
             val state by pageVm.state.collectAsStateWithLifecycle()
             ReportDrawnWhen { page != pager.currentPage || !state.loading || state.creators.isNotEmpty() || state.posts.isNotEmpty() }
+            val pageQuery by pageVm.query.collectAsStateWithLifecycle()
             val grid = rememberLazyGridState()
             LaunchedEffect(app, grid, pager) {
                 app.scrollToTop.filter { it == 0 }.collectLatest {
                     if (pager.currentPage == page) { filtering = false; grid.animateScrollToItem(0) }
                 }
             }
-            val pageQuery by pageVm.query.collectAsStateWithLifecycle()
             val pageFilters by pageVm.filters.collectAsStateWithLifecycle()
             // Re-entering this composition after a detail page is not a new search.
             // Save the criteria alongside the grid so restoration cannot reset its anchor.

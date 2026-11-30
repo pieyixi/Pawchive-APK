@@ -45,6 +45,7 @@ import pw.pawchive.data.*
 import pw.pawchive.media.*
 
 @Serializable data object HomeKey : NavKey
+@Serializable data class WorkSearchKey(val filters: String) : NavKey
 @Serializable data object FeedKey : NavKey
 @Serializable data object MineKey : NavKey
 @Serializable data class AuthorKey(val service: String, val user: String) : NavKey
@@ -131,6 +132,7 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
     val viewModelDecorator = rememberViewModelStoreNavEntryDecorator<NavKey>()
     val latestOpen by rememberUpdatedState<(NavKey) -> Unit>({ open(it) })
     val latestBack by rememberUpdatedState<() -> Unit>({ back() })
+    val currentDestination by rememberUpdatedState(stack.lastOrNull())
     val latestSave by rememberUpdatedState(save)
     val latestDark by rememberUpdatedState(dark)
     val latestHome by rememberUpdatedState<() -> Unit>({ tab=0;homeStack.clear();homeStack.add(HomeKey) })
@@ -142,7 +144,26 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
     // recomposition cannot overwrite NavDisplay's pop decision with an unchanged stack.
     val provider = remember(app, container, context) {
         entryProvider<NavKey> {
-            entry<HomeKey> { RootDestination(0, selectTab, container.navigationIcons) { HomeScreen(app, { latestOpen(AuthorKey(it.service, it.id)) }, { latestOpen(PostKey(it.service, it.user, it.id)) }, { selectTab(2) }) } }
+            entry<HomeKey> {
+                RootDestination(0, selectTab, container.navigationIcons) {
+                    HomeScreen(app, { latestOpen(AuthorKey(it.service, it.id)) },
+                        { latestOpen(PostKey(it.service, it.user, it.id)) }, { selectTab(2) },
+                        { latestOpen(WorkSearchKey(wireJson.encodeToString(it))) })
+                }
+            }
+            entry<WorkSearchKey>(metadata = NavDisplay.transitionSpec {
+                slideInHorizontally(PawMotion.searchEnter()) { it } togetherWith androidx.compose.animation.ExitTransition.None
+            } + NavDisplay.popTransitionSpec {
+                androidx.compose.animation.EnterTransition.None togetherWith slideOutHorizontally(PawMotion.searchExit()) { it }
+            } + NavDisplay.predictivePopTransitionSpec {
+                androidx.compose.animation.EnterTransition.None togetherWith slideOutHorizontally(PawMotion.searchExit()) { it }
+            }) { key ->
+                val vm: HomeViewModel = viewModel(factory = vmFactory {
+                    HomeViewModel(repo, it, workSearchOnly = true, initialFilters = wireJson.decodeFromString<SearchFilters>(key.filters))
+                })
+                WorkSearchScreen(vm, app, currentDestination == key, { latestBack() },
+                    { latestOpen(PostKey(it.service, it.user, it.id)) })
+            }
             entry<FeedKey> { RootDestination(1, selectTab, container.navigationIcons) { FeedScreen(app, { latestOpen(AuthorKey(it.service, it.id)) }, { latestOpen(PostKey(it.service, it.user, it.id)) }) } }
             entry<MineKey> { RootDestination(2, selectTab, container.navigationIcons) { MineScreen(app, latestDark, { app.action { repo.setDark(!latestDark) } }, { latestOpen(it) }) } }
             entry<AuthorKey> { key ->
@@ -180,7 +201,9 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
                 }
             }) { padding ->
             holder.SaveableStateProvider(tab) {
-                NavDisplay(backStack = stack, modifier = Modifier.padding(padding).then(if (stack.size > 1) Modifier.imePadding() else Modifier).clipToBounds(), onBack = { back() },
+                NavDisplay(backStack = stack, modifier = Modifier.padding(padding)
+                    .then(if (stack.size > 1 && stack.lastOrNull() !is WorkSearchKey) Modifier.imePadding() else Modifier)
+                    .clipToBounds(), onBack = { back() },
                     transitionSpec = {
                         slideInHorizontally(PawMotion.page()) { it } togetherWith
                             slideOutHorizontally(PawMotion.page()) { -it / 4 }

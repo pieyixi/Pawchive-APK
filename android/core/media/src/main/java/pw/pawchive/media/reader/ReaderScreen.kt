@@ -45,7 +45,9 @@ private val SettingsSaver = Saver<ReaderSettings, String>(save = { wireJson.enco
 @Composable
 fun ReaderScreen(title: String, files: List<RemoteFile>, initialPage: Int,
     initialSettings: ReaderSettings, onSettingsChange: (ReaderSettings) -> Unit,
-    onProgress: (Int) -> Unit, onBack: () -> Unit, onSave: (RemoteFile, Boolean) -> Unit) {
+    onProgress: (Int) -> Unit, onBack: () -> Unit, onSave: (RemoteFile, Boolean) -> Unit,
+    timerDialog: @Composable (initial: Int, onConfirm: (Int) -> Unit, onDismiss: () -> Unit) -> Unit,
+) {
     val context = LocalContext.current
     val activity = LocalActivity.current
     val view = LocalView.current
@@ -214,8 +216,11 @@ fun ReaderScreen(title: String, files: List<RemoteFile>, initialPage: Int,
         ReaderOptionsSheet(quickActions, actions, optionsState = options,
             onOptionsChange = { transform -> options = transform(options); onSettingsChange(options) }, onDismiss = { optionsOpen = false })
     }
-    if (timerDialogShown) NumberPickerDialog("自动翻页间隔（秒）", 1..60, timerSeconds,
-        onConfirm = { timerSeconds = it; timerRunning = true; timerDialogShown = false }, onDismiss = { timerDialogShown = false })
+    if (timerDialogShown) timerDialog(
+        timerSeconds,
+        { timerSeconds = it; timerRunning = true; timerDialogShown = false },
+        { timerDialogShown = false },
+    )
 }
 
 /** Turns at most one page per fling, the way a pager does. */

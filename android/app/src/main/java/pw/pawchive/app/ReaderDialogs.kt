@@ -16,13 +16,10 @@
  *     along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-package pw.pawchive.media.reader
+package pw.pawchive.app
 
 import android.widget.NumberPicker
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -33,7 +30,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.viewinterop.AndroidView
 
 @Composable
-fun NumberPickerDialog(
+internal fun ReaderTimerDialog(
     title: String,
     range: IntRange,
     initial: Int,
@@ -42,31 +39,23 @@ fun NumberPickerDialog(
 ) {
     var value by remember { mutableIntStateOf(initial.coerceIn(range)) }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            AndroidView(
-                factory = { context ->
-                    NumberPicker(context).apply {
-                        minValue = range.first
-                        maxValue = range.last
-                        this.value = value
-                        setOnValueChangedListener { _, _, new -> value = new }
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
-        },
-        confirmButton = {
-            TextButton(onClick = { onConfirm(value) }) {
-                Text(stringResource(android.R.string.ok))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(android.R.string.cancel))
-            }
-        },
-    )
+    PawConfirmationDialog(
+        title = title,
+        confirmLabel = stringResource(android.R.string.ok),
+        cancelLabel = stringResource(android.R.string.cancel),
+        onDismiss = onDismiss,
+        onConfirm = { onConfirm(value) },
+    ) {
+        AndroidView(
+            factory = { context ->
+                NumberPicker(context).apply {
+                    minValue = range.first
+                    maxValue = range.last
+                    this.value = value
+                    setOnValueChangedListener { _, _, new -> value = new }
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
 }

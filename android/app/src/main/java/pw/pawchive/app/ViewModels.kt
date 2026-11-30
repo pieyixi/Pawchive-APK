@@ -55,11 +55,17 @@ class AppViewModel(val repo: PawRepository) : ViewModel() {
 
 data class HomeState(val creators: List<Creator> = emptyList(), val posts: List<Post> = emptyList(), val loading: Boolean = false, val more: Boolean = true, val error: String? = null)
 @OptIn(FlowPreview::class)
-class HomeViewModel(private val repo: PawRepository, private val saved: SavedStateHandle, initialCategory: Int = 1) : ViewModel() {
+class HomeViewModel(
+    private val repo: PawRepository,
+    private val saved: SavedStateHandle,
+    initialCategory: Int = 1,
+    private val workSearchOnly: Boolean = false,
+    initialFilters: SearchFilters = SearchFilters(),
+) : ViewModel() {
     val query = saved.getStateFlow("query", "")
     val category = saved.getStateFlow("category", initialCategory)
-    val filters = saved.getStateFlow("filters", wireJson.encodeToString(SearchFilters())).map { wireJson.decodeFromString<SearchFilters>(it) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, wireJson.decodeFromString(saved.get<String>("filters") ?: wireJson.encodeToString(SearchFilters())))
+    val filters = saved.getStateFlow("filters", wireJson.encodeToString(initialFilters)).map { wireJson.decodeFromString<SearchFilters>(it) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, saved.get<String>("filters")?.let { wireJson.decodeFromString<SearchFilters>(it) } ?: initialFilters)
     fun filters(value: SearchFilters) { saved["filters"] = wireJson.encodeToString(value) }
     val state = MutableStateFlow(HomeState(loading = true))
     private var request: Job? = null
@@ -78,7 +84,7 @@ class HomeViewModel(private val repo: PawRepository, private val saved: SavedSta
         viewModelScope.launch {
             var previous: Triple<String, Int, SearchFilters>? = null
             combine(query, category, filters) { q, c, f -> Triple(q, c, f) }.distinctUntilChanged().collect { value ->
-                val debounce = previous != null && previous!!.second == value.second && previous!!.third == value.third
+                val debounce = value.second == 0 && previous != null && previous!!.second == value.second && previous!!.third == value.third
                 previous = value
                 debounceJob?.cancel()
                 if (debounce) {
@@ -92,13 +98,24 @@ class HomeViewModel(private val repo: PawRepository, private val saved: SavedSta
             }
         }
     }
-    fun query(value: String) { saved["query"] = value }
+    fun query(value: String) {
+        if (workSearchOnly && value != query.value) {
+            requestId++
+            request?.cancel()
+            state.value = HomeState(loading = value.isNotBlank())
+        }
+        saved["query"] = value
+    }
     fun category(value: Int) { if (value != category.value) saved["category"] = value }
     private var authorMaintenanceStarted = false
     fun load(append: Boolean, force: Boolean = false) {
         if (force && !append) debounceJob?.cancel()
         if (append && (state.value.loading || !state.value.more)) return
         request?.cancel(); val token = ++requestId; val q = query.value; val type = category.value; val options = filters.value
+        if (workSearchOnly && q.isBlank()) {
+            state.value = HomeState()
+            return
+        }
         val started = android.os.SystemClock.elapsedRealtime()
         if (!append) offset = 0
         state.value = state.value.copy(loading = true, error = null)

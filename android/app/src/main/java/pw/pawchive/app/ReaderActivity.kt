@@ -72,7 +72,10 @@ class ReaderActivity : ComponentActivity() {
                         ReaderScreen(ready.title, remember(ready) { ready.images }, initialPage, initialSettings,
                             onSettingsChange = { value -> lifecycleScope.launch { repository.setReaderSettings(value) } },
                             onProgress = { page -> lifecycleScope.launch(Dispatchers.IO) { repository.dao.metadata(Metadata("reader:$service:$user:$postId", page.toString())) } },
-                            onBack = { finish() }, onSave = save)
+                            onBack = { finish() }, onSave = save,
+                            timerDialog = { initial, onConfirm, onDismiss ->
+                                ReaderTimerDialog("自动翻页间隔（秒）", 1..60, initial, onConfirm, onDismiss)
+                            })
                     }
                 } else if (error != null) Page("图片阅读", { finish() }) { StatusContent(false, error) }
                 else if (ready != null && ready.images.isEmpty()) Page("图片阅读", { finish() }) { StatusContent(false, "没有图片") }
