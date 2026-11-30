@@ -1,6 +1,8 @@
 package pw.pawchive.app
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -13,8 +15,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
@@ -72,30 +78,42 @@ internal fun PawConfirmationDialog(
                     }
                 }
                 HorizontalDivider(thickness = onePixel, color = dividerColor)
-                Row(Modifier.padding(horizontal = 12.dp).height(IntrinsicSize.Min)) {
-                    Box(
-                        Modifier.weight(1f).heightIn(min = 44.dp).fillMaxHeight()
-                            .clickable(role = Role.Button, onClick = onDismiss)
-                            .padding(horizontal = 4.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(cancelLabel, style = actionStyle)
-                    }
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                    ConfirmationAction(
+                        cancelLabel, actionStyle, colors.onSurface, onDismiss,
+                        labelPadding = PaddingValues(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                    )
                     VerticalDivider(thickness = onePixel, color = dividerColor)
-                    Box(
-                        Modifier.weight(1f).heightIn(min = 44.dp).fillMaxHeight()
-                            .clickable(enabled = confirmEnabled, role = Role.Button, onClick = onConfirm)
-                            .padding(horizontal = 4.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            confirmLabel,
-                            style = actionStyle,
-                            color = if (confirmEnabled) Pink else colors.onSurface.copy(alpha = .38f),
-                        )
-                    }
+                    ConfirmationAction(
+                        confirmLabel, actionStyle, if (confirmEnabled) Pink else colors.onSurface.copy(alpha = .38f), onConfirm,
+                        enabled = confirmEnabled,
+                        labelPadding = PaddingValues(start = 4.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
+                    )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun RowScope.ConfirmationAction(
+    label: String,
+    style: TextStyle,
+    color: Color,
+    onClick: () -> Unit,
+    labelPadding: PaddingValues,
+    enabled: Boolean = true,
+) {
+    val interactions = remember { MutableInteractionSource() }
+    val pressed by interactions.collectIsPressedAsState()
+    val pressedColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .12f)
+    Box(
+        Modifier.weight(1f).heightIn(min = 44.dp).fillMaxHeight()
+            .drawBehind { if (enabled && pressed) drawRect(pressedColor) }
+            .clickable(interactionSource = interactions, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(labelPadding),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, style = style, color = color)
     }
 }

@@ -386,8 +386,13 @@ internal fun HomeSearchOutline(value: String, placeholder: String, style: TextSt
                 if (value.isEmpty()) Text(placeholder, style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 content()
             }
-            if (value.isNotEmpty() && onClear != null) IconButton(onClick = onClear, modifier = Modifier.size(36.dp)) {
-                Icon(Icons.Outlined.Close, "清空搜索", Modifier.size(18.dp))
+            if (value.isNotEmpty() && onClear != null) {
+                Box(
+                    Modifier.size(36.dp).clickable(interactionSource = null, indication = null, role = Role.Button, onClick = onClear),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Outlined.Close, "清空搜索", Modifier.size(18.dp))
+                }
             }
         }
     }

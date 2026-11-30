@@ -92,7 +92,7 @@ fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Box(Modifier.size(48.dp).clickable { filtering = false; onMine() }, contentAlignment = Alignment.Center) { Avatar(null) }
             if (category == 1) {
-                Box(Modifier.weight(1f).height(48.dp).clickable { filtering = false; onWorkSearch(filters) },
+                Box(Modifier.weight(1f).height(48.dp).quietClick { filtering = false; onWorkSearch(filters) },
                     contentAlignment = Alignment.Center) {
                     HomeSearchOutline("", "搜索作品", inputStyle) {}
                 }
