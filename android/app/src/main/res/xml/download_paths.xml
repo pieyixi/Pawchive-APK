@@ -1,0 +1,3 @@
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <external-path name="pawchive_downloads" path="Download/Pawchive/" />
+</paths>

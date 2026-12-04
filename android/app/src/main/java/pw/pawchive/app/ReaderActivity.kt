@@ -1,0 +1,114 @@
+package pw.pawchive.app
+
+import android.content.*
+import android.os.*
+import android.net.Uri
+import android.view.KeyEvent
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.*
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
+import pw.pawchive.data.*
+import pw.pawchive.media.reader.*
+
+/** Hitomi-style full-screen reader window; parent navigation/insets remain intact. */
+class ReaderActivity : ComponentActivity() {
+    private val volume = VolumePageTurnDispatcher()
+    private val handledKeys = mutableSetOf<Int>()
+
+    companion object {
+        fun intent(context: Context, service: String, user: String, post: String, page: Int) = Intent()
+            .setComponent(ComponentName(BuildConfig.APPLICATION_ID, ReaderActivity::class.java.name))
+            .putExtra("service", service).putExtra("user", user).putExtra("post", post).putExtra("page", page)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        fun downloadedIntent(context: Context, row: DownloadRow) = Intent(context, ReaderActivity::class.java)
+            .putExtra("downloadId", row.id)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        val container = (application as PawApplication).container
+        val appearanceWindow = AppearanceWindow(this, container.repository.appearance.state.value)
+        super.onCreate(savedInstanceState)
+        appearanceWindow.awaitFirstComposition()
+        val repository = container.repository
+        val downloadId = intent.getStringExtra("downloadId")
+        val service = intent.getStringExtra("service").orEmpty()
+        val user = intent.getStringExtra("user").orEmpty()
+        val postId = intent.getStringExtra("post").orEmpty()
+        if (downloadId == null && (service.isEmpty() || user.isEmpty() || postId.isEmpty())) return finish()
+        val initialPage = intent.getIntExtra("page", 0)
+        setContent {
+            val appearance by repository.appearance.state.collectAsStateWithLifecycle()
+            val settings by repository.readerSettings.collectAsStateWithLifecycle<ReaderSettings?>(null)
+            var post by remember { mutableStateOf<Post?>(null) }
+            var localPages by remember { mutableStateOf(emptyList<Uri>()) }
+            var localStart by remember { mutableIntStateOf(0) }
+            var error by remember { mutableStateOf<String?>(null) }
+            LaunchedEffect(service, user, postId, downloadId) {
+                try {
+                    if (downloadId == null) {
+                        post = repository.cachedPosts("post:$service:$user:$postId").firstOrNull() ?: repository.post(service, user, postId)
+                    } else {
+                        val selected = repository.dao.download(downloadId) ?: error("下载记录不存在")
+                        val rows = sortDownloadedFiles(repository.dao.downloads().first().filter {
+                            (if (selected.postKey == null) it.id == selected.id else it.postKey == selected.postKey) &&
+                                it.status == "complete" && downloadKind(it) == DownloadKind.IMAGE
+                        })
+                        localStart = rows.indexOfFirst { it.id == selected.id }.coerceAtLeast(0)
+                        localPages = rows.map { Uri.parse(it.destination) }
+                        val title = selected.postKey?.let { repository.dao.downloadWork(it)?.title } ?: selected.name
+                        post = Post(selected.id, "", "", title, attachments = rows.map { RemoteFile(it.name, "/${it.id}") })
+                    }
+                }
+                catch (e: Exception) { if (e is CancellationException) throw e; error = e.message }
+            }
+            val loaded = appearance ?: return@setContent
+            val dark = loaded.dark ?: isSystemInDarkTheme()
+            SideEffect {
+                appearanceWindow.apply(dark, loaded.dark)
+            }
+            PawTheme(dark) {
+                val download = rememberWorkDownload(container.downloads) { message -> Toast.makeText(this, message, Toast.LENGTH_SHORT).show() }
+                val ready = post
+                if (ready != null && settings != null && ready.images.isNotEmpty()) {
+                    val initialSettings = remember { settings!! }
+                    CompositionLocalProvider(LocalVolumePageTurn provides volume) {
+                        ReaderScreen(ready.title, remember(ready) { ready.images }, if (downloadId == null) initialPage else localStart, initialSettings,
+                            onSettingsChange = { value -> lifecycleScope.launch { repository.setReaderSettings(value) } },
+                            onProgress = { page ->
+                                if (downloadId == null) lifecycleScope.launch(Dispatchers.IO) {
+                                    repository.dao.metadata(Metadata("reader:$service:$user:$postId", page.toString()))
+                                }
+                            },
+                            onBack = { finish() }, onDownload = { files, original -> download(ready, files, original) },
+                            timerDialog = { initial, onConfirm, onDismiss ->
+                                ReaderTimerDialog("自动翻页间隔（秒）", 1..60, initial, onConfirm, onDismiss)
+                            }, localPages = localPages)
+                    }
+                } else if (error != null) Page("图片阅读", { finish() }) { StatusContent(false, error) }
+                else if (ready != null && ready.images.isEmpty()) Page("图片阅读", { finish() }) { StatusContent(false, "没有图片") }
+                else Box(Modifier.fillMaxSize().background(androidx.compose.material3.MaterialTheme.colorScheme.background).safeDrawingPadding()) { StatusContent(true) }
+            }
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val delta = when (keyCode) { KeyEvent.KEYCODE_VOLUME_UP -> -1; KeyEvent.KEYCODE_VOLUME_DOWN -> 1; else -> 0 }
+        if (delta != 0 && volume.turn(delta)) { handledKeys.add(keyCode); return true }
+        return super.onKeyDown(keyCode, event)
+    }
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (handledKeys.remove(keyCode)) return true
+        return super.onKeyUp(keyCode, event)
+    }
+}
