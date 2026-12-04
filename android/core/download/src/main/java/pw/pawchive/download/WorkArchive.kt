@@ -28,7 +28,9 @@ internal fun archiveSegments(name: String): List<String> {
     return parts.map { cleanDownloadName(it, "文件", 160) }
 }
 
-internal suspend fun extractWorkArchive(context: Context, repo: PawRepository, row: DownloadRow, deleteOriginal: Boolean): Boolean =
+internal suspend fun extractWorkArchive(
+    context: Context, repo: PawRepository, row: DownloadRow, deleteOriginal: Boolean, storage: PublicWorkFiles,
+): Boolean =
     withContext(Dispatchers.IO) {
         extractionMutex.withLock {
             val dao = repo.dao
@@ -37,11 +39,10 @@ internal suspend fun extractWorkArchive(context: Context, repo: PawRepository, r
             if (dao.metadata(marker) != null) return@withLock false
             require(row.status == "complete") { "压缩包还未下载完成" }
             val source = Uri.parse(row.destination)
-            val storage = PublicWorkFiles(context)
             val staging = File(context.cacheDir, "extract-${UUID.randomUUID()}")
             check(staging.mkdir()) { "无法创建解压临时目录" }
             val outputs = ArrayList<DownloadRow>()
-            val locations = ArrayList<Uri>()
+            val locations = LinkedHashMap<Uri, String>()
             val operation = currentCoroutineContext()
             var bytes = 0L
             var committed = false
@@ -64,9 +65,9 @@ internal suspend fun extractWorkArchive(context: Context, repo: PawRepository, r
                     check(outputs.size < 30_000) { "压缩包内文件太多" }
                     val segments = archiveSegments(raw)
                     val relative = segments.dropLast(1).joinToString("/")
-                    val path = if (relative.isEmpty()) work.folder else "${work.folder}/$relative"
+                    val path = work.fileDirectory(relative)
                     val (uri, name) = storage.create(path, segments.last())
-                    locations += uri
+                    locations[uri] = path
                     val initial = bytes
                     context.contentResolver.openOutputStream(uri, "w")?.use { target ->
                         extract(object : FilterOutputStream(target) {
@@ -112,16 +113,16 @@ internal suspend fun extractWorkArchive(context: Context, repo: PawRepository, r
                 check(outputs.isNotEmpty()) { "压缩包没有可解压的文件" }
                 operation.ensureActive()
                 withContext(NonCancellable) {
-                    locations.forEach(storage::publish)
+                    locations.keys.forEach(storage::publish)
                     dao.finishExtraction(outputs, marker)
                     committed = true
-                    if (deleteOriginal && runCatching { storage.delete(source) }.getOrDefault(false)) {
+                    if (deleteOriginal && runCatching { storage.delete(source, work.fileDirectory(row.directory)) }.getOrDefault(false)) {
                         dao.markArchiveExtracted(row.id)
                     }
                 }
                 true
             } finally {
-                if (!committed) locations.forEach { runCatching { storage.delete(it) } }
+                if (!committed) locations.forEach { (uri, path) -> runCatching { storage.delete(uri, path) } }
                 staging.deleteRecursively()
             }
         }

@@ -19,6 +19,11 @@ import kotlinx.coroutines.sync.withLock
 import okhttp3.Request
 import pw.pawchive.data.*
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -50,12 +55,37 @@ internal fun cleanDownloadName(value: String, fallback: String, limit: Int = 200
 internal fun workFolder(post: Post, author: String): String =
     "[${cleanDownloadName(author, "作者", 48)}][${cleanDownloadName(post.id, "作品", 36)}] ${cleanDownloadName(post.title, "无标题", 96)}"
 
-internal class PublicWorkFiles(private val context: Context) {
+internal fun DownloadWork.fileDirectory(subdirectory: String): String =
+    if (subdirectory.isEmpty()) folder else "$folder/$subdirectory"
+
+internal fun pruneEmptyWorkDirectories(root: File, directory: String) {
+    if (directory.split('/').any { it.isBlank() || it == "." || it == ".." || '\\' in it || ':' in it }) return
+    val base = root.canonicalFile
+    var current = File(base, directory)
+    if (current.canonicalFile != current) return
+    while (current != base) {
+        val path = current.toPath()
+        try {
+            if (!Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).isDirectory) return
+            Files.delete(path)
+        } catch (_: NoSuchFileException) {
+            // A previous deletion may already have removed this level.
+        } catch (_: IOException) {
+            // A non-empty or inaccessible directory also protects its parents.
+            return
+        }
+        current = current.parentFile ?: return
+    }
+}
+
+internal class PublicWorkFiles(private val context: Context, private val privateDirectory: File? = null) {
     private val resolver get() = context.contentResolver
     private val root get() = "${Environment.DIRECTORY_DOWNLOADS}/Pawchive"
+    private val directoryRoot get() = privateDirectory
+        ?: File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Pawchive")
 
     fun create(directory: String, name: String): Pair<Uri, String> {
-        if (Build.VERSION.SDK_INT >= 29) {
+        if (privateDirectory == null && Build.VERSION.SDK_INT >= 29) {
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime(name))
@@ -65,7 +95,7 @@ internal class PublicWorkFiles(private val context: Context) {
             return uri to (resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)
                 ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: name)
         }
-        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Pawchive/$directory")
+        val dir = File(directoryRoot, directory)
         check(dir.isDirectory || dir.mkdirs()) { "无法创建下载目录" }
         val base = name.substringBeforeLast('.', name)
         val ext = name.removePrefix(base)
@@ -85,8 +115,20 @@ internal class PublicWorkFiles(private val context: Context) {
         }
     }
 
-    fun delete(uri: Uri): Boolean = if (uri.scheme == "file") File(requireNotNull(uri.path)).delete()
-        else resolver.delete(uri, null, null) > 0
+    fun delete(uri: Uri, workDirectory: String? = null): Boolean {
+        val deleted = if (uri.scheme == "file") File(requireNotNull(uri.path)).delete()
+            else resolver.delete(uri, null, null) > 0
+        if (workDirectory != null) {
+            try {
+                pruneEmptyWorkDirectories(directoryRoot, workDirectory)
+            } catch (_: IOException) {
+                // Directory cleanup is optional if shared storage is unavailable.
+            } catch (_: SecurityException) {
+                // Some devices do not allow path-based changes in shared storage.
+            }
+        }
+        return deleted
+    }
 
     fun accessibleUri(uri: Uri): Uri = if (uri.scheme == "file")
         FileProvider.getUriForFile(context, "${context.packageName}.downloads", File(requireNotNull(uri.path)))

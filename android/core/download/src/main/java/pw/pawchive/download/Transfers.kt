@@ -38,9 +38,15 @@ object TransferRuntime {
     fun jobId(id: String) = id.hashCode() and 0x7fffffff
 }
 
-class DownloadCoordinator(private val context: Context, private val repository: PawRepository) {
+class DownloadCoordinator internal constructor(
+    private val context: Context,
+    private val repository: PawRepository,
+    private val storage: PublicWorkFiles,
+) {
+    constructor(context: Context, repository: PawRepository) : this(context, repository, PublicWorkFiles(context))
+
     fun coverFor(work: DownloadWork): File = localWorkCover(context, work.key)
-    fun openableUri(destination: String): Uri = PublicWorkFiles(context).accessibleUri(Uri.parse(destination))
+    fun openableUri(destination: String): Uri = storage.accessibleUri(Uri.parse(destination))
 
     suspend fun enqueueWork(post: Post, files: List<RemoteFile>, original: Boolean = true): Int = withContext(Dispatchers.IO) {
         val author = repository.dao.creatorsByKey(listOf(post.authorKey)).firstOrNull()?.name?.ifBlank { post.user } ?: post.user
@@ -72,11 +78,10 @@ class DownloadCoordinator(private val context: Context, private val repository: 
                 }
                 val rawName = file.name.ifBlank { file.path.substringAfterLast('/') }
                 val name = if (preview) rawName.substringBeforeLast('.', rawName) + "（预览）." + file.extension else rawName
-                val output = PublicWorkFiles(context)
-                val (uri, storedName) = output.create(work.folder, cleanDownloadName(name, "文件"))
+                val (uri, storedName) = storage.create(work.folder, cleanDownloadName(name, "文件"))
                 val row = DownloadRow(UUID.randomUUID().toString(), storedName, url, uri.toString(), postKey = work.key)
                 try { dao.download(row) } catch (error: Exception) {
-                    runCatching { output.delete(uri) }
+                    runCatching { storage.delete(uri, work.folder) }
                     throw error
                 }
                 schedule(row.id)
@@ -87,7 +92,7 @@ class DownloadCoordinator(private val context: Context, private val repository: 
     }
 
     suspend fun extractArchive(row: DownloadRow, deleteOriginal: Boolean): Boolean =
-        extractWorkArchive(context, repository, row, deleteOriginal)
+        extractWorkArchive(context, repository, row, deleteOriginal, storage)
 
     suspend fun deleteFiles(ids: Set<String>): Int = withContext(Dispatchers.IO) {
         extractionMutex.withLock {
@@ -98,7 +103,8 @@ class DownloadCoordinator(private val context: Context, private val repository: 
                         val row = repository.dao.download(id) ?: continue
                         if (row.status in setOf("running", "queued")) cancel(id)
                         val uri = Uri.parse(row.destination)
-                        val removed = PublicWorkFiles(context).delete(uri)
+                        val directory = row.postKey?.let { repository.dao.downloadWork(it) }?.fileDirectory(row.directory)
+                        val removed = storage.delete(uri, directory)
                         if (!removed) {
                             val present = try {
                                 context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
@@ -151,7 +157,7 @@ class DownloadCoordinator(private val context: Context, private val repository: 
             repository.dao.download(it.copy(status = "cancelled", error = null))
             File(context.cacheDir, "transfers/$id.part").delete()
             if (it.postKey != null || Build.VERSION.SDK_INT >= 29 && Uri.parse(it.destination).authority == "media") {
-                runCatching { PublicWorkFiles(context).delete(Uri.parse(it.destination)) }
+                runCatching { storage.delete(Uri.parse(it.destination)) }
             }
         }
     }

@@ -2,7 +2,6 @@ package pw.pawchive.download
 
 import android.content.Context
 import android.net.Uri
-import android.os.Build
 import android.util.Base64
 import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -10,7 +9,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import org.junit.Assert.*
-import org.junit.Assume.assumeTrue
 import org.junit.Assume.assumeNotNull
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -18,6 +16,7 @@ import pw.pawchive.data.DownloadRow
 import pw.pawchive.data.DownloadWork
 import pw.pawchive.data.PawDatabase
 import pw.pawchive.data.PawRepository
+import java.io.File
 import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -28,10 +27,11 @@ class WorkArchiveDeviceTest {
     @Test fun invalidSecondPathRollsBackAndKeepsSource() = archiveCase("C:blocked.jpg", true)
     @Test fun deletingAFileAlsoRemovesItsDownloadRecord() = withArchive("fixture.zip", { context, uri ->
         writeZip(context, uri, "pages/1.jpg")
-    }) { context, repo, source, row ->
-        assertEquals(0, DownloadCoordinator(context, repo).deleteFiles(setOf(row.id)))
+    }) { context, repo, coordinator, source, row ->
+        assertEquals(0, coordinator.deleteFiles(setOf(row.id)))
         assertNull(repo.dao.download(row.id))
         assertNull(runCatching { context.contentResolver.openInputStream(source)?.use { it.read() } }.getOrNull())
+        assertFalse(File(requireNotNull(source.path)).parentFile!!.exists())
     }
 
     @Test fun rar5UsesTheSameWorkDirectory() {
@@ -41,8 +41,8 @@ class WorkArchiveDeviceTest {
             requireNotNull(context.contentResolver.openOutputStream(source)).use {
                 it.write(Base64.decode(fixture, Base64.DEFAULT))
             }
-        }) { context, repo, source, row ->
-            assertTrue(extractWorkArchive(context, repo, row, false))
+        }) { context, repo, coordinator, source, row ->
+            assertTrue(coordinator.extractArchive(row, false))
             assertEquals("complete", repo.dao.download(row.id)?.status)
             val files = repo.dao.downloads().first().filter { it.id != row.id }
             assertTrue(files.isNotEmpty())
@@ -53,19 +53,20 @@ class WorkArchiveDeviceTest {
 
     private fun archiveCase(secondEntry: String, rejected: Boolean) = withArchive("fixture.zip", { context, uri ->
         writeZip(context, uri, secondEntry)
-    }) { context, repo, source, row ->
+    }) { context, repo, coordinator, source, row ->
         if (rejected) {
-            val error = runCatching { extractWorkArchive(context, repo, row, true) }.exceptionOrNull()
+            val error = runCatching { coordinator.extractArchive(row, true) }.exceptionOrNull()
             assertTrue(error.toString(), error is IllegalArgumentException)
             assertEquals(1, repo.dao.downloads().first().size)
             assertTrue(context.contentResolver.openInputStream(source)?.use { it.read() >= 0 } == true)
+            assertFalse(File(File(requireNotNull(source.path)).parentFile, "docs").exists())
         } else {
-            assertTrue(extractWorkArchive(context, repo, row, true))
+            assertTrue(coordinator.extractArchive(row, true))
             val files = repo.dao.downloads().first().filter { it.status == "complete" }
             assertEquals(setOf("pages", "docs/notes"), files.map { it.directory }.toSet())
             assertEquals("extracted", repo.dao.download(row.id)?.status)
             assertNull(runCatching { context.contentResolver.openInputStream(source)?.use { it.read() } }.getOrNull())
-            assertFalse(extractWorkArchive(context, repo, row, true))
+            assertFalse(coordinator.extractArchive(row, true))
             for (file in files) {
                 assertEquals("fixture", context.contentResolver.openInputStream(Uri.parse(file.destination))?.bufferedReader()?.use { it.readText() })
             }
@@ -75,29 +76,29 @@ class WorkArchiveDeviceTest {
     private fun withArchive(
         filename: String,
         write: (Context, Uri) -> Unit,
-        verify: suspend (Context, PawRepository, Uri, DownloadRow) -> Unit,
+        verify: suspend (Context, PawRepository, DownloadCoordinator, Uri, DownloadRow) -> Unit,
     ) = runBlocking {
-        assumeTrue(Build.VERSION.SDK_INT >= 29)
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val database = Room.inMemoryDatabaseBuilder(context, PawDatabase::class.java).build()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val repo = PawRepository(context, scope, database = database)
-        val storage = PublicWorkFiles(context)
         val id = UUID.randomUUID().toString()
-        val work = DownloadWork(id, "Pawchive-QA-${id.take(8)}", "Fixture", "QA", null)
-        val (source, name) = storage.create(work.folder, filename)
+        val fixtureRoot = File(context.cacheDir, "archive-fixture-$id")
+        val storage = PublicWorkFiles(context, privateDirectory = fixtureRoot)
+        val coordinator = DownloadCoordinator(context, repo, storage)
+        val work = DownloadWork(id, "work", "Fixture", "QA", null)
         try {
+            val (source, name) = storage.create(work.folder, filename)
             write(context, source)
             storage.publish(source)
             val row = DownloadRow(id, name, "", source.toString(), "complete", postKey = id)
             repo.dao.downloadWork(work)
             repo.dao.download(row)
-            verify(context, repo, source, row)
+            verify(context, repo, coordinator, source, row)
         } finally {
-            repo.dao.downloads().first().forEach { runCatching { storage.delete(Uri.parse(it.destination)) } }
-            runCatching { storage.delete(source) }
             scope.cancel()
             database.close()
+            fixtureRoot.deleteRecursively()
         }
     }
 
