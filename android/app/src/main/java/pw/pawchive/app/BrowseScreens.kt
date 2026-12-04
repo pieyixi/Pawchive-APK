@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.ui.focus.onFocusChanged
@@ -37,6 +38,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -50,15 +52,29 @@ import androidx.activity.compose.ReportDrawnWhen
 import coil3.compose.AsyncImage
 import androidx.compose.ui.layout.ContentScale
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.collectLatest
 import pw.pawchive.data.*
 import pw.pawchive.media.PreviewImage
 
+private val WorkSizeAnimation = tween<IntSize>(210)
+private val OffscreenWorkSize = snap<IntSize>()
+
 @Composable
 fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) -> Unit, onMine: () -> Unit,
     onWorkSearch: (SearchFilters) -> Unit) {
     val blocked by app.blocked.collectAsStateWithLifecycle()
+    val homeWorkLayout by app.homeWorkLayout.collectAsStateWithLifecycle()
+    val workGrid = rememberLazyGridState()
+    var resizingWorkKeys by remember { mutableStateOf(emptySet<String>()) }
+    var layoutTransitionActive by remember { mutableStateOf(false) }
+    LaunchedEffect(homeWorkLayout, layoutTransitionActive) {
+        if (layoutTransitionActive) {
+            delay(230)
+            layoutTransitionActive = false
+        }
+    }
     val pager = rememberPagerState(initialPage = 1, pageCount = { 2 })
     val category = pager.currentPage
     val vm: HomeViewModel = viewModel(key = "home-page-$category", factory = vmFactory { HomeViewModel(app.repo, it, category) })
@@ -109,10 +125,21 @@ fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
         }
         Box(Modifier.fillMaxWidth()) {
             Box(Modifier.align(Alignment.Center)) { PagerTabStrip(listOf("作者", "作品"), pager, beforeChange = { filtering = false; focus.clearFocus() }) }
-            Box(Modifier.align(Alignment.CenterEnd).padding(end = 4.dp).size(44.dp).testTag("advanced_search_button").quietClick {
-                if (filtering) filtering = false else { filterSession++; filtering = true; keyboard?.hide() }
-            }, contentAlignment = Alignment.Center) {
-                Icon(painterResource(R.drawable.ic_search_filter), "高级搜索", Modifier.size(22.dp), tint = if (filters.isDefault) MaterialTheme.colorScheme.onSurfaceVariant else Pink)
+            val end = Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)
+            if (category == 0) {
+                Box(end.size(44.dp).testTag("advanced_search_button").quietClick {
+                    if (filtering) filtering = false else { filterSession++; filtering = true; keyboard?.hide() }
+                }, contentAlignment = Alignment.Center) {
+                    Icon(painterResource(R.drawable.ic_search_filter), "高级搜索", Modifier.size(22.dp), tint = if (filters.isDefault) MaterialTheme.colorScheme.onSurfaceVariant else Pink)
+                }
+            } else homeWorkLayout?.let { layout ->
+                HomeLayoutButton(layout, end) {
+                    val choices = HomeWorkLayout.entries
+                    val next = choices[(layout.ordinal + 1) % choices.size]
+                    resizingWorkKeys = workGrid.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }.toSet()
+                    layoutTransitionActive = true
+                    app.setWorkLayout(next)
+                }
             }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -120,9 +147,12 @@ fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
         HorizontalPager(state = pager, modifier = Modifier.fillMaxSize().testTag("home_pager"), key = { it }, userScrollEnabled = !filtering) { page ->
             val pageVm: HomeViewModel = viewModel(key = "home-page-$page", factory = vmFactory { HomeViewModel(app.repo, it, page) })
             val state by pageVm.state.collectAsStateWithLifecycle()
-            ReportDrawnWhen { page != pager.currentPage || !state.loading || state.creators.isNotEmpty() || state.posts.isNotEmpty() }
+            ReportDrawnWhen {
+                page != pager.currentPage || (page == 0 || homeWorkLayout != null) &&
+                    (!state.loading || state.creators.isNotEmpty() || state.posts.isNotEmpty())
+            }
             val pageQuery by pageVm.query.collectAsStateWithLifecycle()
-            val grid = rememberLazyGridState()
+            val grid = if (page == 1) workGrid else rememberLazyGridState()
             LaunchedEffect(app, grid, pager) {
                 app.scrollToTop.filter { it == 0 }.collectLatest {
                     if (pager.currentPage == page) { filtering = false; grid.animateScrollToItem(0) }
@@ -153,10 +183,13 @@ fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
             val nearEnd by remember(grid, count) { derivedStateOf {
                 (grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= count - 6
             } }
-            LaunchedEffect(nearEnd, count, loadedCount, state.loading, state.more, state.error) {
-                if (count > 0 && loadedCount > 0 && nearEnd && state.more && !state.loading && state.error == null) pageVm.load(true)
+            val deferPaging = page == 1 && layoutTransitionActive
+            LaunchedEffect(nearEnd, count, loadedCount, state.loading, state.more, state.error, deferPaging) {
+                if (!deferPaging && count > 0 && loadedCount > 0 && nearEnd && state.more && !state.loading && state.error == null) pageVm.load(true)
             }
-            LazyVerticalGrid(columns = GridCells.Fixed(2), state = grid, modifier = Modifier.fillMaxSize().background(if (page == 1) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.background).testTag("home_grid_$page"), contentPadding = PaddingValues(6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val layout = if (page == 0) HomeWorkLayout.TWO_COLUMNS else homeWorkLayout
+            if (layout == null) return@HorizontalPager
+            BrowseGrid(layout, grid, Modifier.fillMaxSize().testTag("home_grid_$page"), works = page == 1) {
                 if (page == 0) items(visibleCreators, key = { it.key }) { author ->
                     Column(Modifier.fillMaxWidth().testTag("home_author_card").clip(RoundedCornerShape(6.dp)).clickable { onAuthor(author) }.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Box {
@@ -168,7 +201,13 @@ fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
                             modifier = Modifier.padding(top = 10.dp).testTag("home_author_name"))
                         Text(author.service, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 4.dp))
                     }
-                } else items(visiblePosts, key = { it.key }) { WorkCard(it, app) { onPost(it) } }
+                } else items(visiblePosts, key = { it.key }, contentType = { "work" }) {
+                    val placement = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
+                    val sizeAnimation = if (it.key in resizingWorkKeys) WorkSizeAnimation else OffscreenWorkSize
+                    Box(placement.animateContentSize(sizeAnimation)) {
+                        WorkCard(it, app, layout = layout) { onPost(it) }
+                    }
+                }
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     when {
                         state.loading -> StatusContent(true)
@@ -266,7 +305,7 @@ fun AuthorScreen(vm: AuthorViewModel, app: AppViewModel, onBack: () -> Unit, onP
         HorizontalDivider(Modifier.testTag("author_works_divider"), color = MaterialTheme.colorScheme.outlineVariant)
         LazyVerticalGrid(GridCells.Fixed(2), state = grid, modifier = Modifier.weight(1f).testTag("author_works_grid"),
             contentPadding = PaddingValues(6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            items(state.posts, key = { it.key }) { post -> WorkCard(post, app, showMenu = false) { onPost(post) } }
+            items(state.posts, key = { it.key }) { post -> WorkCard(post, app) { onPost(post) } }
             item(span = { GridItemSpan(maxLineSpan) }) { if (state.loading || state.error != null || state.posts.isEmpty()) StatusContent(state.loading, state.error) { vm.load(false) } }
         }
     }
@@ -304,6 +343,7 @@ private fun AuthorName(name: String, canCopy: Boolean, onCopied: () -> Unit) {
 @Composable
 fun FeedScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) -> Unit) {
     val rawPosts by app.feed.collectAsStateWithLifecycle()
+    val compactFeed by app.compactFeed.collectAsStateWithLifecycle()
     val blocked by app.blocked.collectAsStateWithLifecycle()
     val blockedKeys = remember(blocked) { blocked.mapTo(HashSet(blocked.size)) { it.key } }
     val posts = remember(rawPosts, blockedKeys) { rawPosts.filterNot { it.authorKey in blockedKeys } }
@@ -311,7 +351,15 @@ fun FeedScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
     val authorsByKey = remember(follows) { follows.associateBy { it.key } }
     val status by app.repo.feedStatus.collectAsStateWithLifecycle()
     val list = rememberLazyListState()
-    LaunchedEffect(app, list) { app.scrollToTop.filter { it == 1 }.collectLatest { list.animateScrollToItem(0) } }
+    LaunchedEffect(app, list) {
+        app.scrollToTop.filter { it == 1 }.collectLatest {
+            if (list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0 && !list.isScrollInProgress) {
+                app.refreshFeed()
+            } else {
+                list.animateScrollToItem(0)
+            }
+        }
+    }
     val refresh = rememberPullToRefreshState()
     val ordered = remember(follows, posts, blockedKeys) {
         val times = HashMap<String, Long>()
@@ -334,25 +382,86 @@ fun FeedScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
                     if (status.running && status.total > 0) Text("${status.checked}/${status.total}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } }
                 if (status.error != null) item(key = "error") { StatusContent(false, status.error) { app.refreshFeed() } }
-                if (posts.isEmpty()) item(key = "empty") { StatusContent(status.running, if (follows.isEmpty()) "关注作者后在这里查看动态" else "暂无动态") }
-                items(posts, key = { it.key }) { post ->
+                val compact = compactFeed
+                if (posts.isEmpty() || compact == null) item(key = "empty") {
+                    StatusContent(status.running || compact == null, if (follows.isEmpty()) "关注作者后在这里查看动态" else "暂无动态")
+                } else items(posts, key = { it.key }) { post ->
                     val author = authorsByKey[post.authorKey]
-                    Column(Modifier.fillMaxWidth().clickable { onPost(post) }.padding(14.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                            Box(Modifier.size(48.dp).clickable { if (author != null) onAuthor(author) }, contentAlignment = Alignment.Center) { Avatar(author, Modifier.size(40.dp)) }
-                            Column(Modifier.padding(start = 8.dp).weight(1f)) {
-                                Text(author?.name ?: post.user, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
-                                Text(displayTime(post.feedTimestamp), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+                    val name = author?.name?.ifBlank { post.user } ?: post.user
+                    val time = displayTime(post.feedTimestamp)
+                    if (compact) {
+                        val byline = if (time.isBlank()) name else "$name · $time"
+                        SideWorkCard(post, byline, { onPost(post) }, onAuthor = author?.let { creator -> { onAuthor(creator) } }) {
+                            WorkMenuButton(post, app)
+                        }
+                    } else {
+                        Column(Modifier.fillMaxWidth().clickable { onPost(post) }.padding(14.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                Box(Modifier.size(48.dp).clickable(enabled = author != null) { author?.let(onAuthor) },
+                                    contentAlignment = Alignment.Center) { Avatar(author, Modifier.size(40.dp)) }
+                                Column(Modifier.padding(start = 8.dp).weight(1f)) {
+                                    Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                                    Text(time, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+                                }
+                                WorkMenuButton(post, app)
+                            }
+                            Text(post.title.ifBlank { "无标题" }, maxLines = 3, overflow = TextOverflow.Ellipsis, fontSize = 15.sp,
+                                modifier = Modifier.padding(vertical = 10.dp))
+                            post.cover?.let { cover ->
+                                var ratio by rememberSaveable(cover.path) { mutableFloatStateOf(1.6f) }
+                                AsyncImage(cover.thumbnail, "作品封面", Modifier.fillMaxWidth().aspectRatio(ratio).clip(RoundedCornerShape(5.dp)),
+                                    contentScale = ContentScale.Fit, onSuccess = { result ->
+                                        val size = result.painter.intrinsicSize
+                                        if (size.width > 0 && size.height > 0) ratio = size.width / size.height
+                                    })
                             }
                         }
-                        Text(post.title, maxLines = 3, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, modifier = Modifier.padding(vertical = 10.dp))
-                        post.cover?.let { cover ->
-                            var ratio by rememberSaveable(cover.path) { mutableFloatStateOf(1.6f) }
-                            AsyncImage(cover.thumbnail, "作品封面", Modifier.fillMaxWidth().aspectRatio(ratio).clip(RoundedCornerShape(5.dp)), contentScale = ContentScale.Fit,
-                                onSuccess = { result -> val size = result.painter.intrinsicSize; if (size.width > 0 && size.height > 0) ratio = size.width / size.height })
+                        HorizontalDivider(thickness = 7.dp, color = MaterialTheme.colorScheme.surfaceVariant)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeLayoutButton(layout: HomeWorkLayout, modifier: Modifier, cycle: () -> Unit) {
+    val label = when (layout) {
+        HomeWorkLayout.TWO_COLUMNS -> "双列"
+        HomeWorkLayout.LARGE_COVER -> "单列大封面"
+        HomeWorkLayout.SIDE_COVER -> "单列左封面"
+    }
+    val tint = MaterialTheme.colorScheme.onSurfaceVariant
+    Box(modifier.size(44.dp).testTag("home_work_layout").semantics {
+        contentDescription = "切换作品布局"
+        stateDescription = label
+    }.clickable(role = Role.Button, onClick = cycle), contentAlignment = Alignment.Center) {
+        Crossfade(layout, animationSpec = tween(160), label = "作品布局") { style ->
+            Canvas(Modifier.size(23.dp)) {
+                val unit = size.width / 24
+                fun block(x: Float, y: Float, w: Float, h: Float, filled: Boolean = false) {
+                    drawRoundRect(tint, androidx.compose.ui.geometry.Offset(x * unit, y * unit),
+                        androidx.compose.ui.geometry.Size(w * unit, h * unit),
+                        androidx.compose.ui.geometry.CornerRadius(1.4f * unit),
+                        style = if (filled) androidx.compose.ui.graphics.drawscope.Fill
+                            else androidx.compose.ui.graphics.drawscope.Stroke(1.55f * unit))
+                }
+                when (style) {
+                    HomeWorkLayout.TWO_COLUMNS -> {
+                        for (x in listOf(3f, 13f)) for (y in listOf(3f, 13f)) block(x, y, 8f, 8f)
+                    }
+                    HomeWorkLayout.LARGE_COVER -> {
+                        block(3f, 3f, 18f, 11f)
+                        block(3f, 17f, 14f, 1.7f, true)
+                        block(3f, 21f, 9f, 1.7f, true)
+                    }
+                    HomeWorkLayout.SIDE_COVER -> {
+                        for (y in listOf(3f, 13f)) {
+                            block(3f, y, 7f, 7f)
+                            block(13f, y + 1f, 8f, 1.6f, true)
+                            block(13f, y + 5f, 6f, 1.6f, true)
                         }
                     }
-                    HorizontalDivider(thickness = 7.dp, color = MaterialTheme.colorScheme.surfaceVariant)
                 }
             }
         }

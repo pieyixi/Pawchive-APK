@@ -45,8 +45,9 @@ private val SettingsSaver = Saver<ReaderSettings, String>(save = { wireJson.enco
 @Composable
 fun ReaderScreen(title: String, files: List<RemoteFile>, initialPage: Int,
     initialSettings: ReaderSettings, onSettingsChange: (ReaderSettings) -> Unit,
-    onProgress: (Int) -> Unit, onBack: () -> Unit, onSave: (RemoteFile, Boolean) -> Unit,
+    onProgress: (Int) -> Unit, onBack: () -> Unit, onDownload: (List<RemoteFile>, Boolean) -> Unit,
     timerDialog: @Composable (initial: Int, onConfirm: (Int) -> Unit, onDismiss: () -> Unit) -> Unit,
+    localPages: List<android.net.Uri> = emptyList(),
 ) {
     val context = LocalContext.current
     val activity = LocalActivity.current
@@ -55,7 +56,7 @@ fun ReaderScreen(title: String, files: List<RemoteFile>, initialPage: Int,
     val configuration = LocalConfiguration.current
     val scope = rememberCoroutineScope()
     var options by rememberSaveable(stateSaver = SettingsSaver) { mutableStateOf(initialSettings) }
-    val source = remember(files) { PreviewReaderSource(context, files) }
+    val source = remember(files, localPages) { PreviewReaderSource(context, files, localPages = localPages) }
     DisposableEffect(source) { onDispose { source.close() } }
     val cached by source.cachedPages.collectAsStateWithLifecycle()
     var currentPage by rememberSaveable { mutableIntStateOf(initialPage.coerceIn(0, files.lastIndex) + 1) }
@@ -139,12 +140,15 @@ fun ReaderScreen(title: String, files: List<RemoteFile>, initialPage: Int,
     }
     var optionsOpen by remember { mutableStateOf(false) }
     var pageGridOpen by remember { mutableStateOf(false) }
+    var downloadGrid by rememberSaveable { mutableStateOf(false) }
+    var pickedPages by rememberSaveable { mutableStateOf(arrayListOf<Int>()) }
+    var downloadOriginal by rememberSaveable { mutableStateOf(false) }
     var targetPage by rememberSaveable { mutableIntStateOf(0) }
     val actedPage = targetPage.takeIf { it > 0 } ?: currentPage
     var timerDialogShown by remember { mutableStateOf(false) }
     var timerSeconds by rememberSaveable { mutableIntStateOf(5) }
     var timerRunning by rememberSaveable { mutableStateOf(false) }
-    VolumePageTurnHandler(if (options.volumePageTurn && !optionsOpen && !pageGridOpen && !timerDialogShown) { { turn(it) } } else null)
+    VolumePageTurnHandler(if (options.volumePageTurn && !optionsOpen && !pageGridOpen && !downloadGrid && !timerDialogShown) { { turn(it) } } else null)
 
     if (timerRunning) {
         DisposableEffect(view) { view.keepScreenOn = true; onDispose { view.keepScreenOn = false } }
@@ -153,7 +157,7 @@ fun ReaderScreen(title: String, files: List<RemoteFile>, initialPage: Int,
                 while (true) {
                     delay(timerSeconds * 1000L)
                     if (!listState.canScrollForward) { timerRunning = false; return@repeatOnLifecycle }
-                    if (!optionsOpen && !pageGridOpen && !timerDialogShown && !dragging) turn(1)
+                    if (!optionsOpen && !pageGridOpen && !downloadGrid && !timerDialogShown && !dragging) turn(1)
                 }
             }
         }
@@ -205,10 +209,28 @@ fun ReaderScreen(title: String, files: List<RemoteFile>, initialPage: Int,
         }
     }
     if (pageGridOpen) ReaderPageGridSheet(source, files.size, currentPage, downloadedPages, onPageSelected = { pageGridOpen = false; jumpToPage(it) }, onDismiss = { pageGridOpen = false })
+    if (downloadGrid) ReaderPageGridSheet(
+        source, files.size, actedPage, downloadedPages,
+        onPageSelected = { page ->
+            pickedPages = ArrayList(if (page in pickedPages) pickedPages - page else pickedPages + page)
+        },
+        onDismiss = { downloadGrid = false },
+        selectedPages = pickedPages.toSet(),
+        original = downloadOriginal,
+        onOriginalChange = { downloadOriginal = it },
+        onDownload = {
+            onDownload(pickedPages.sorted().mapNotNull { files.getOrNull(it - 1) }, downloadOriginal)
+            downloadGrid = false
+        },
+    )
     if (optionsOpen) {
-        val quickActions = listOf(
-            ReaderQuickAction("保存", { rememberVectorPainter(Icons.Default.Download) }) { optionsOpen = false; onSave(files[actedPage - 1], false) },
-            ReaderQuickAction("保存到…", { rememberVectorPainter(Icons.Default.FolderOpen) }) { optionsOpen = false; onSave(files[actedPage - 1], true) },
+        val quickActions = if (localPages.isNotEmpty()) emptyList() else listOf(
+            ReaderQuickAction("下载", { rememberVectorPainter(Icons.Default.Download) }) {
+                targetPage = actedPage
+                pickedPages = arrayListOf(actedPage)
+                optionsOpen = false
+                downloadGrid = true
+            },
             ReaderQuickAction(if (originalPage == actedPage - 1) "返回预览" else "查看原图", { rememberVectorPainter(Icons.Default.ZoomIn) }) {
                 originalPage = if (originalPage == actedPage - 1) -1 else actedPage - 1; optionsOpen = false
             })

@@ -26,6 +26,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.jsoup.Jsoup
 import java.util.concurrent.atomic.AtomicLong
 import java.io.IOException
+import java.util.UUID
 
 const val POPULAR_CACHE_MS = 21_600_000L
 
@@ -41,6 +42,18 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE creators ADD COLUMN indexed INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE creators ADD COLUMN favorited INTEGER NOT NULL DEFAULT 0")
+            }
+        }, object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE collections ADD COLUMN folderId TEXT NOT NULL DEFAULT 'default'")
+                db.execSQL("ALTER TABLE collections ADD COLUMN favoriteRank INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE TABLE IF NOT EXISTS favorite_folders (owner TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(owner, id))")
+            }
+        }, object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE downloads ADD COLUMN postKey TEXT")
+                db.execSQL("ALTER TABLE downloads ADD COLUMN directory TEXT NOT NULL DEFAULT ''")
+                db.execSQL("CREATE TABLE IF NOT EXISTS download_works (`key` TEXT NOT NULL PRIMARY KEY, folder TEXT NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL, cover TEXT)")
             }
         }).build()
     val dao = db.dao()
@@ -68,6 +81,23 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
     suspend fun setHideMediaLessWorks(value: Boolean) { context.preferences.edit { it[booleanPreferencesKey("hide_media_less_works")] = value } }
     val hideSuspectedNovels: Flow<Boolean> = context.preferences.data.map { it[booleanPreferencesKey("hide_suspected_novels")] ?: false }.distinctUntilChanged()
     suspend fun setHideSuspectedNovels(value: Boolean) { context.preferences.edit { it[booleanPreferencesKey("hide_suspected_novels")] = value } }
+    private val homeWorkLayoutKey = stringPreferencesKey("home_work_layout")
+    val homeWorkLayout: Flow<HomeWorkLayout> = context.preferences.data.map { preferences ->
+        HomeWorkLayout.entries.firstOrNull { it.preference == preferences[homeWorkLayoutKey] } ?: HomeWorkLayout.TWO_COLUMNS
+    }.distinctUntilChanged()
+    suspend fun setHomeWorkLayout(value: HomeWorkLayout) {
+        context.preferences.edit { it[homeWorkLayoutKey] = value.preference }
+    }
+    private val compactFeedKey = booleanPreferencesKey("compact_feed")
+    private val deleteArchiveKey = booleanPreferencesKey("delete_archive_after_extract")
+    val deleteArchiveAfterExtract = context.preferences.data.map { it[deleteArchiveKey] ?: false }.distinctUntilChanged()
+    suspend fun setDeleteArchiveAfterExtract(value: Boolean) {
+        context.preferences.edit { it[deleteArchiveKey] = value }
+    }
+    val compactFeed: Flow<Boolean> = context.preferences.data.map { it[compactFeedKey] ?: false }.distinctUntilChanged()
+    suspend fun setCompactFeed(value: Boolean) {
+        context.preferences.edit { it[compactFeedKey] = value }
+    }
     private val novelGate = Semaphore(3)
 
     /** Emit ready results in site order, before they can enter the visible list. */
@@ -181,7 +211,20 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
     }
 
     fun followed(): Flow<List<Creator>> = account.flatMapLatest { state -> dao.watchCollection(state.owner, "author").map { rows -> rows.map { wireJson.decodeFromString<Creator>(it.payload) } } }.flowOn(Dispatchers.Default)
-    fun collected(kind: String): Flow<List<Post>> = account.flatMapLatest { state -> dao.watchCollection(state.owner, kind).map { rows -> rows.map { wireJson.decodeFromString<Post>(it.payload) } } }.flowOn(Dispatchers.Default)
+    private val historyLimit = 500
+    fun collected(kind: String): Flow<List<Post>> = account.flatMapLatest { state ->
+        val rows = if (kind == "history") dao.watchHistory(state.owner, historyLimit) else dao.watchCollection(state.owner, kind)
+        rows.map { collection -> collection.map { wireJson.decodeFromString<Post>(it.payload) } }
+    }.flowOn(Dispatchers.Default)
+    fun favoriteLibrary(): Flow<FavoriteLibrary> = account.map { it.owner }.distinctUntilChanged().flatMapLatest { owner ->
+        combine(dao.watchFavoriteFolders(owner), dao.watchFavoriteRows(owner)) { folders, works ->
+            FavoriteLibrary(owner, listOf(DefaultFavorites) + folders.map { FavoriteFolder(it.id, it.name) },
+                works.map { FavoriteEntry(wireJson.decodeFromString(it.payload), it.folderId) })
+        }
+    }.flowOn(Dispatchers.Default)
+
+    suspend fun favoriteAuthorNames(authorKeys: Collection<String>): Map<String, String> =
+        authorKeys.distinct().chunked(400).flatMap { dao.creatorsByKey(it) }.associate { it.key to it.name }
     fun blockedAuthors(): Flow<List<Creator>> = account.flatMapLatest { state -> dao.watchCollection(state.owner, "blocked").map { rows -> rows.map { row ->
         // 0.1.6 stored a representative post under the author key. Read it as an author.
         val json = wireJson.parseToJsonElement(row.payload).jsonObject
@@ -240,32 +283,139 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
         if (token != generation.get()) return@withLock
         db.withTransaction {
             replaceAuthors(state.owner, authors)
-            dao.clearCollection(state.owner, "favorite")
-            posts.forEach { dao.collect(CollectionRow(state.owner, "favorite", it.key, it.timestamp, wireJson.encodeToString(it.compact()))) }
+            val previous = dao.favoriteRows(state.owner)
+            val incoming = reconcileFavorites(state.owner, previous, posts, System.currentTimeMillis())
+            val keys = incoming.mapTo(HashSet(), CollectionRow::key)
+            previous.filterNot { it.key in keys }.map(CollectionRow::key).chunked(400).forEach { dao.removeFavoriteRows(state.owner, it) }
+            val oldByKey = previous.associateBy(CollectionRow::key)
+            val changed = incoming.filter { oldByKey[it.key] != it }
+            if (changed.isNotEmpty()) dao.collectAll(changed)
         }
     } }
 
     suspend fun follow(author: Creator, selected: Boolean) = changeCollection("author", author.key, author.service, author.id, null, wireJson.encodeToString(author), selected)
-    suspend fun favorite(post: Post, selected: Boolean) = changeCollection("favorite", post.key, post.service, post.user, post.id, wireJson.encodeToString(post.compact()), selected)
-    private suspend fun changeCollection(kind: String, key: String, service: String, user: String, post: String?, payload: String, selected: Boolean) = withContext(Dispatchers.IO) { collectionMutex.withLock {
-        val state = account.value; val token = generation.get()
-        if (state.username != null) {
-            val path = "${if (post == null) "creator" else "post"}/${segment(service)}/${segment(user)}" + (post?.let { "/${segment(it)}" } ?: "")
-            val request = Request.Builder().url("$SITE/api/v1/favorites/$path")
-            if (selected) request.post(ByteArray(0).toRequestBody()) else request.delete()
-            accountNetwork.client.newCall(request.build()).await().use { response ->
-                if (response.code == 401) { expireSession(token); throw IOException("登录已失效，请重新登录") }
-                response.requireSuccess()
+    suspend fun createFavoriteFolder(name: String, owner: String): FavoriteFolder = withContext(Dispatchers.IO) { collectionMutex.withLock {
+        requireFavoriteOwner(owner)
+        val cleanName = validateFavoriteFolderName(owner, name)
+        val id = UUID.randomUUID().toString()
+        dao.insertFavoriteFolder(FavoriteFolderRow(owner, id, cleanName, System.currentTimeMillis()))
+        FavoriteFolder(id, cleanName)
+    } }
+
+    suspend fun renameFavoriteFolder(owner: String, id: String, name: String): FavoriteFolder = withContext(Dispatchers.IO) { collectionMutex.withLock {
+        requireFavoriteOwner(owner)
+        require(id != DefaultFavoriteFolder) { "默认收藏夹不可重命名" }
+        val cleanName = validateFavoriteFolderName(owner, name, exceptId = id)
+        require(dao.renameFavoriteFolder(owner, id, cleanName) == 1) { "收藏夹已不可用" }
+        FavoriteFolder(id, cleanName)
+    } }
+
+    private suspend fun validateFavoriteFolderName(owner: String, name: String, exceptId: String? = null): String {
+        val cleanName = name.trim()
+        require(cleanName.isNotEmpty() && cleanName.length <= 40) { "收藏夹名称需为 1–40 个字符" }
+        require(!cleanName.equals(DefaultFavorites.name, true) &&
+            dao.favoriteFolders(owner).none { it.id != exceptId && it.name.equals(cleanName, true) }) { "已有同名收藏夹" }
+        return cleanName
+    }
+
+    suspend fun favorite(post: Post, selected: Boolean, folderId: String? = null, owner: String = account.value.owner) = withContext(Dispatchers.IO) { collectionMutex.withLock {
+        val state = requireFavoriteOwner(owner)
+        val token = generation.get()
+        val existing = dao.favoriteRow(owner, post.key)
+        val target = folderId ?: existing?.folderId ?: DefaultFavoriteFolder
+        if (selected) requireFavoriteFolder(owner, target)
+        if (selected == (existing != null) && (!selected || target == existing?.folderId)) return@withLock
+        if (state.username != null && selected != (existing != null)) {
+            updateSiteFavorite(post.service, post.user, post.id, selected, token)
+        }
+        if (token != generation.get()) throw CancellationException("Account changed")
+        db.withTransaction {
+            if (selected) {
+                val now = System.currentTimeMillis()
+                val rank = (dao.favoriteRows(owner).maxOfOrNull(CollectionRow::displayRank) ?: 0L).coerceAtLeast(now) + 1
+                dao.collect(existing?.copy(folderId = target, favoriteRank = rank)
+                    ?: CollectionRow(owner, "favorite", post.key, now, wireJson.encodeToString(post.compact()), target, rank))
+            } else dao.uncollect(owner, "favorite", post.key)
+        }
+    } }
+
+    suspend fun moveFavorites(owner: String, source: String, target: String, keys: Set<String>) = withContext(Dispatchers.IO) { collectionMutex.withLock {
+        requireFavoriteOwner(owner)
+        if (target == source || keys.isEmpty()) return@withLock
+        requireFavoriteFolder(owner, target)
+        db.withTransaction {
+            val all = dao.favoriteRows(owner)
+            val moving = all.filter { it.folderId == source && it.key in keys }
+            val top = (all.maxOfOrNull(CollectionRow::displayRank) ?: 0L).coerceAtLeast(System.currentTimeMillis())
+            if (moving.isNotEmpty()) dao.collectAll(moving.mapIndexed { index, row ->
+                row.copy(folderId = target, favoriteRank = top + moving.size - index)
+            })
+        }
+    } }
+
+    suspend fun deleteFavoriteFolders(owner: String, ids: Set<String>) = withContext(Dispatchers.IO) { collectionMutex.withLock {
+        requireFavoriteOwner(owner)
+        val custom = (ids - DefaultFavoriteFolder).toList()
+        db.withTransaction {
+            custom.chunked(500).forEach { batch ->
+                dao.reassignFavoriteFolders(owner, batch, DefaultFavoriteFolder)
+                dao.deleteFavoriteFolders(owner, batch)
             }
         }
+    } }
+
+    suspend fun reorderFavorites(owner: String, folder: String, keys: List<String>) = withContext(Dispatchers.IO) { collectionMutex.withLock {
+        requireFavoriteOwner(owner)
+        db.withTransaction {
+            val all = dao.favoriteRows(owner)
+            val rows = all.filter { it.folderId == folder }
+            val requested = keys.toSet()
+            val byKey = rows.associateBy(CollectionRow::key)
+            val ordered = rows.filterNot { it.key in requested } + keys.distinct().mapNotNull(byKey::get)
+            if (rows == ordered) return@withTransaction
+            val top = (all.maxOfOrNull(CollectionRow::displayRank) ?: 0L).coerceAtLeast(System.currentTimeMillis())
+            dao.collectAll(ordered.mapIndexed { index, row -> row.copy(favoriteRank = top + ordered.size - index) })
+        }
+    } }
+
+    private fun requireFavoriteOwner(owner: String): AccountState = account.value.also {
+        if (it.owner != owner || it.restoring) throw CancellationException("Account changed")
+    }
+
+    private suspend fun requireFavoriteFolder(owner: String, id: String) {
+        require(id == DefaultFavoriteFolder || dao.favoriteFolders(owner).any { it.id == id }) { "收藏夹已不可用" }
+    }
+
+    private suspend fun updateSiteFavorite(service: String, user: String, post: String?, selected: Boolean, token: Long) {
+        val path = "${if (post == null) "creator" else "post"}/${segment(service)}/${segment(user)}" + (post?.let { "/${segment(it)}" } ?: "")
+        val request = Request.Builder().url("$SITE/api/v1/favorites/$path")
+        if (selected) request.post(ByteArray(0).toRequestBody()) else request.delete()
+        accountNetwork.client.newCall(request.build()).await().use { response ->
+            if (response.code == 401) { expireSession(token); throw IOException("登录已失效，请重新登录") }
+            response.requireSuccess()
+        }
+    }
+
+    private suspend fun changeCollection(kind: String, key: String, service: String, user: String, post: String?, payload: String, selected: Boolean) = withContext(Dispatchers.IO) { collectionMutex.withLock {
+        val state = account.value; val token = generation.get()
+        if (state.username != null) updateSiteFavorite(service, user, post, selected, token)
         if (token == generation.get()) {
             if (selected) dao.collect(CollectionRow(state.owner, kind, key, System.currentTimeMillis(), payload)) else dao.uncollect(state.owner, kind, key)
         }
     } }
-    suspend fun history(post: Post) {
-        val owner = account.value.owner
-        dao.collect(CollectionRow(owner, "history", post.key, System.currentTimeMillis(), wireJson.encodeToString(post.compact())))
-        dao.collection(owner, "history").drop(200).forEach { dao.uncollect(owner, "history", it.key) }
+    suspend fun history(post: Post, owner: String) = withContext(Dispatchers.IO) {
+        if (owner != account.value.owner || account.value.restoring) return@withContext
+        val row = CollectionRow(owner, "history", post.key, System.currentTimeMillis(), wireJson.encodeToString(post.compact()))
+        db.withTransaction {
+            dao.collect(row)
+            dao.trimHistory(owner, historyLimit)
+        }
+    }
+
+    suspend fun removeLocalWorks(owner: String, kind: String, keys: Set<String>) = withContext(Dispatchers.IO) {
+        require(kind == "history" || kind == "later")
+        requireFavoriteOwner(owner)
+        db.withTransaction { keys.toList().chunked(500).forEach { dao.uncollectMany(owner, kind, it) } }
     }
 
     @OptIn(ExperimentalSerializationApi::class)
@@ -423,7 +573,7 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
     }
     suspend fun post(service: String, user: String, id: String): Post = withContext(Dispatchers.IO) {
         val cacheScope = "post:$service:$user:$id"
-        try { api.post(service, user, id).also { storePosts(cacheScope, listOf(it)); history(it) } }
+        try { api.post(service, user, id).also { storePosts(cacheScope, listOf(it)) } }
         catch (e: Exception) { if (e is CancellationException) throw e; dao.posts(cacheScope).firstOrNull()?.let { wireJson.decodeFromString(it.payload) } ?: throw e }
     }
     suspend fun storePosts(scope: String, posts: List<Post>) = db.withTransaction {

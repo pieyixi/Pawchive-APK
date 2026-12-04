@@ -1,6 +1,7 @@
 package pw.pawchive.data
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.json.*
 import java.time.Instant
 import java.time.LocalDateTime
@@ -9,6 +10,12 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 
 const val SITE = "https://pawchive.pw"
 val wireJson = Json { ignoreUnknownKeys = true; coerceInputValues = true; explicitNulls = false }
+
+enum class HomeWorkLayout(val preference: String) {
+    TWO_COLUMNS("two_columns"),
+    LARGE_COVER("large_cover"),
+    SIDE_COVER("side_cover"),
+}
 
 @Serializable
 data class Creator(
@@ -46,7 +53,8 @@ data class Post(
     val title: String = "", val content: String = "",
     val published: JsonElement? = null, val added: JsonElement? = null,
     val edited: JsonElement? = null,
-    val file: RemoteFile? = null, val attachments: List<RemoteFile> = emptyList()
+    val file: RemoteFile? = null, val attachments: List<RemoteFile> = emptyList(),
+    @SerialName("faved_seq") val favoriteSequence: JsonElement? = null,
 ) {
     val key get() = "$service:$user:$id"
     val authorKey get() = "$service:$user"

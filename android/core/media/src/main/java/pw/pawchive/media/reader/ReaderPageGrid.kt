@@ -22,6 +22,13 @@ import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -41,12 +48,19 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
@@ -76,6 +90,10 @@ fun ReaderPageGridSheet(
     downloadedPages: List<Boolean>,
     onPageSelected: (Int) -> Unit,
     onDismiss: () -> Unit,
+    selectedPages: Set<Int>? = null,
+    original: Boolean = false,
+    onOriginalChange: (Boolean) -> Unit = {},
+    onDownload: () -> Unit = {},
 ) {
     val navigationBars = WindowInsets.navigationBars.asPaddingValues()
     val layoutDirection = LocalLayoutDirection.current
@@ -85,8 +103,9 @@ fun ReaderPageGridSheet(
             (currentPage - 1).coerceAtLeast(0) / PAGE_GRID_COLUMNS * PAGE_GRID_COLUMNS
     )
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Box {
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = selectedPages != null)) {
+        Column {
+        Box(Modifier.weight(1f, fill = false)) {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(PAGE_GRID_COLUMNS),
                 modifier = Modifier.testTag("reader_page_grid"),
@@ -108,6 +127,7 @@ fun ReaderPageGridSheet(
                         page = index + 1,
                         downloaded = downloadedPages.getOrElse(index) { false },
                         current = index + 1 == currentPage,
+                        selected = selectedPages?.contains(index + 1),
                         onClick = { onPageSelected(index + 1) },
                     )
                 }
@@ -126,6 +146,20 @@ fun ReaderPageGridSheet(
                     ),
             )
         }
+        if (selectedPages != null) {
+            HorizontalDivider()
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Row(Modifier.heightIn(min = 48.dp).toggleable(original, role = Role.Checkbox, onValueChange = onOriginalChange),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(original, onCheckedChange = null)
+                    Spacer(Modifier.size(6.dp))
+                    Text("原图")
+                }
+                Button(onClick = onDownload, enabled = selectedPages.isNotEmpty()) { Text("下载") }
+            }
+        }
+        }
     }
 }
 
@@ -135,12 +169,13 @@ private fun PageThumbnail(
     page: Int,
     downloaded: Boolean,
     current: Boolean,
+    selected: Boolean?,
     onClick: () -> Unit,
 ) {
     // Keyed on the page having downloaded, so one that lands while the sheet is
     // open is looked up again instead of staying blank.
     val uri by produceState<Uri?>(null, cache, page, downloaded) {
-        value = withContext(Dispatchers.IO) { runCatching { cache.pageFile(page - 1, false).let { Uri.fromFile(it) } }.getOrNull() }
+        value = withContext(Dispatchers.IO) { runCatching { cache.pageUri(page - 1, false) }.getOrNull() }
     }
 
     val shape = MaterialTheme.shapes.small
@@ -150,7 +185,9 @@ private fun PageThumbnail(
             .aspectRatio(PageThumbnailRatio)
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .clickable(onClick = onClick)
+            .then(if (selected == null) Modifier.clickable(onClick = onClick)
+                else Modifier.toggleable(selected, role = Role.Checkbox) { onClick() }
+                    .semantics { contentDescription = "第 ${page} 张" })
     ) {
         uri?.let {
             AsyncImage(
@@ -161,14 +198,22 @@ private fun PageThumbnail(
             )
         }
 
-        if (current)
+        if (current && selected == null)
             Box(
                 Modifier
                     .fillMaxSize()
                     .border(2.dp, MaterialTheme.colorScheme.primary, shape)
             )
 
-        Text(
+        if (selected != null) {
+            val shape = androidx.compose.foundation.shape.CircleShape
+            Box(Modifier.align(Alignment.BottomEnd).padding(6.dp).size(22.dp)
+                .background(if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.scrim.copy(alpha = .36f), shape)
+                .border(1.5.dp, if (selected) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.White, shape),
+                contentAlignment = Alignment.Center) {
+                if (selected) Text("✓", color = MaterialTheme.colorScheme.onPrimary, style = MaterialTheme.typography.labelSmall)
+            }
+        } else Text(
             page.toString(),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.inverseOnSurface,

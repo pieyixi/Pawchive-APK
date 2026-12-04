@@ -50,6 +50,7 @@ fun DetailScreen(vm: DetailViewModel, app: AppViewModel, onBack: () -> Unit, onA
     val favorites by app.favorites.collectAsStateWithLifecycle()
     var video by rememberSaveable(vm.id) { mutableIntStateOf(-1) }
     var expanded by rememberSaveable(vm.id) { mutableStateOf(false) }
+    var pickFolder by rememberSaveable(vm.id) { mutableStateOf(false) }
     var origin by remember { mutableStateOf<Rect?>(null) }
     var videoTabBounds by remember { mutableStateOf(Rect.Zero) }
     var rootTop by remember { mutableFloatStateOf(0f) }
@@ -77,6 +78,7 @@ fun DetailScreen(vm: DetailViewModel, app: AppViewModel, onBack: () -> Unit, onA
     BoxWithConstraints(Modifier.fillMaxSize().onGloballyPositioned { rootTop = it.boundsInRoot().top }) {
         val post = state.post
         if (post == null) { StatusContent(state.error == null, state.error, vm::load); return@BoxWithConstraints }
+        if (pickFolder) WorkFavoriteSheet(app, post) { pickFolder = false }
         val playerHeight = (maxWidth * 9f / 16f).coerceAtLeast(200.dp)
         Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
             Box(Modifier.fillMaxWidth().height(playerHeight).testTag("detail_top_slot").onGloballyPositioned {slotBounds=it.boundsInRoot()}) {
@@ -101,7 +103,7 @@ fun DetailScreen(vm: DetailViewModel, app: AppViewModel, onBack: () -> Unit, onA
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 val selected = favorites.any { it.key == post.key }
-                Button(onClick = { app.favorite(post) }, modifier = Modifier.weight(1f).heightIn(min = 48.dp), shape = RoundedCornerShape(5.dp), colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.surfaceVariant, contentColor = MaterialTheme.colorScheme.onSurface)) {
+                Button(onClick = { pickFolder = true }, modifier = Modifier.weight(1f).heightIn(min = 48.dp), shape = RoundedCornerShape(5.dp), colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.surfaceVariant, contentColor = MaterialTheme.colorScheme.onSurface)) {
                     Icon(if (selected) Icons.Outlined.Star else Icons.Outlined.StarOutline, null, Modifier.size(22.dp),
                         tint = if (selected) Color(0xFFE6A700) else LocalContentColor.current)
                     Text(if (selected) "已收藏" else "收藏")
@@ -250,19 +252,25 @@ private fun FoldedContent(html: String) {
         if(overflows) Text("展开",Modifier.padding(start=8.dp).heightIn(min=24.dp).testTag("${tag}_expand").clickable {expanded=true},
             color=Pink,fontSize=14.sp,lineHeight=24.sp)
     }
-    if(expanded) ModalBottomSheet(onDismissRequest={expanded=false},sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true),
-        shape=RoundedCornerShape(topStart=12.dp,topEnd=12.dp)) {
-        Column(Modifier.fillMaxWidth().heightIn(max=androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp*.75f)
-            .verticalScroll(rememberScrollState()).padding(horizontal=16.dp).padding(bottom=32.dp)) {
-            SelectionContainer(Modifier.filterTextContextMenuComponents {it.key==TextContextMenuKeys.CopyKey}) {
-                Text(text,Modifier.testTag("${tag}_full"),fontSize=fontSize,lineHeight=lineHeight,fontWeight=weight)
-            }
+    if(expanded) ExpandedContentSheet(onDismiss = { expanded = false }) {
+        SelectionContainer(Modifier.filterTextContextMenuComponents {it.key==TextContextMenuKeys.CopyKey}) {
+            Text(text,Modifier.testTag("${tag}_full"),fontSize=fontSize,lineHeight=lineHeight,fontWeight=weight)
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun FilesScreen(post: Post, save: (RemoteFile, Boolean) -> Unit) {
+internal fun ExpandedContentSheet(onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)) {
+        Column(Modifier.fillMaxWidth().heightIn(max = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp * .75f)
+            .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 32.dp), content = content)
+    }
+}
+
+@Composable
+fun FilesScreen(post: Post, download: (RemoteFile) -> Unit) {
     val files = post.files.filterNot { it.isImage }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp)) {
         if (files.isEmpty()) item { StatusContent(false, "没有可下载的附件") }
@@ -270,7 +278,7 @@ fun FilesScreen(post: Post, save: (RemoteFile, Boolean) -> Unit) {
             Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(if (file.isVideo) Icons.Outlined.VideoFile else Icons.Outlined.FolderZip, null, Modifier.padding(end = 12.dp))
                 Text(file.name.ifBlank { file.path.substringAfterLast('/') }, fontSize = 14.sp, modifier = Modifier.weight(1f), overflow = TextOverflow.Ellipsis, maxLines = 3)
-                TextButton(onClick = { save(file, true) }) { Text("下载") }
+                TextButton(onClick = { download(file) }) { Text("下载") }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }

@@ -1,15 +1,8 @@
 package pw.pawchive.app
 
-import android.Manifest
-import android.content.ContentValues
 import android.net.Uri
-import android.os.Build
-import android.provider.MediaStore
-import android.webkit.MimeTypeMap
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.ReportDrawnWhen
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -53,7 +46,11 @@ import pw.pawchive.media.*
 @Serializable data class VideoKey(val service: String, val user: String, val post: String, val page: Int) : NavKey
 @Serializable data class FilesKey(val service: String, val user: String, val post: String) : NavKey
 @Serializable data class CollectionKey(val kind: String) : NavKey
+@Serializable data class FavoriteFolderKey(val id: String, val managing: Boolean = false) : NavKey
 @Serializable data object TransfersKey : NavKey
+@Serializable data class DownloadedWorkKey(val key: String) : NavKey
+@Serializable data class DownloadedVideoKey(val id: String) : NavKey
+@Serializable data class SettingsSectionKey(val section: String) : NavKey
 @Serializable data object LoginKey : NavKey
 @Serializable data object SettingsKey : NavKey
 
@@ -89,36 +86,7 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
     val focus = LocalFocusManager.current
     fun open(key: NavKey) { focus.clearFocus(); if (stack.lastOrNull() != key) stack.add(key) }
     fun back() { focus.clearFocus(); if (stack.size > 1) stack.removeLastOrNull() }
-    var pendingFile by rememberSaveable { mutableStateOf<String?>(null) }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
-    fun enqueue(file: RemoteFile, uri: Uri) {
-        if (Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        app.action("save:${file.path}") { container.downloads.enqueue(file, uri); app.messages.emit("已加入下载任务") }
-    }
-    val createDocument = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        val file = pendingFile?.let { wireJson.decodeFromString<RemoteFile>(it) }; pendingFile = null
-        if (uri != null && file != null) {
-            runCatching { context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
-            enqueue(file, uri)
-        }
-    }
-    val save: (RemoteFile, Boolean) -> Unit = { file, choose ->
-        val name = file.name.ifBlank { file.path.substringAfterLast('/') }.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(180)
-        if (!choose && file.isImage && Build.VERSION.SDK_INT >= 29) {
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, name)
-                put(MediaStore.Images.Media.MIME_TYPE, MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension) ?: "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Pawchive")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
-            app.action {
-                val uri = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) } ?: error("无法创建图片")
-                enqueue(file, uri)
-            }
-        } else {
-            pendingFile = wireJson.encodeToString(file); createDocument.launch(name)
-        }
-    }
+    val download = rememberWorkDownload(container.downloads) { app.messages.tryEmit(it) }
     val accessibility = LocalAccessibilityManager.current
     LaunchedEffect(app, accessibility) { app.messages.collectLatest { message ->
         snackbar.currentSnackbarData?.dismiss()
@@ -133,12 +101,14 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
     val latestOpen by rememberUpdatedState<(NavKey) -> Unit>({ open(it) })
     val latestBack by rememberUpdatedState<() -> Unit>({ back() })
     val currentDestination by rememberUpdatedState(stack.lastOrNull())
-    val latestSave by rememberUpdatedState(save)
+    val latestDownload by rememberUpdatedState(download)
     val latestDark by rememberUpdatedState(dark)
     val latestHome by rememberUpdatedState<() -> Unit>({ tab=0;homeStack.clear();homeStack.add(HomeKey) })
     val selectTab: (Int) -> Unit = remember(focus, app) { { next ->
         focus.clearFocus()
-        if (next == tab && next < 2) app.scrollToTop.tryEmit(next) else tab = next
+        if (next == tab && next < 2) {
+            if (next == 0 || currentDestination == FeedKey) app.scrollToTop.tryEmit(next)
+        } else tab = next
     } }
     // NavEntry equality includes the content lambda identity. Keep the provider stable so
     // recomposition cannot overwrite NavDisplay's pop decision with an unchanged stack.
@@ -178,11 +148,35 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
                     { latestOpen(VideoKey(key.service, key.user, key.post, it)) }, { latestOpen(FilesKey(key.service, key.user, key.post)) }, { latestHome() })
             }
             entry<VideoKey> { key -> MediaDestination(repo, key.service, key.user, key.post) { post -> post.videos.getOrNull(key.page)?.let { file -> ReferenceVideo(file,post.title,{latestBack()},{latestHome()},Modifier.fillMaxSize(),onLater={app.later(post)},onDownload={latestOpen(FilesKey(key.service,key.user,key.post))}) } } }
-            entry<FilesKey> { key -> Page("下载文件", { latestBack() }) { MediaDestination(repo, key.service, key.user, key.post) { FilesScreen(it, latestSave) } } }
-            entry<CollectionKey> { key -> CollectionScreen(key.kind, app, { latestBack() }, { latestOpen(AuthorKey(it.service, it.id)) }, { latestOpen(PostKey(it.service, it.user, it.id)) }) }
-            entry<TransfersKey> { TransferScreen(app, container.downloads, { latestBack() }) }
+            entry<FilesKey> { key -> Page("下载文件", { latestBack() }) { MediaDestination(repo, key.service, key.user, key.post) { FilesScreen(it) { file -> latestDownload(it, listOf(file), true) } } } }
+            entry<CollectionKey> { key ->
+                if (key.kind == "favorite") FavoritesScreen(app, null, false, { latestBack() },
+                    { id, manage -> latestOpen(FavoriteFolderKey(id, manage)) },
+                    { latestOpen(PostKey(it.service, it.user, it.id)) })
+                else CollectionScreen(key.kind, app, { latestBack() }, { latestOpen(AuthorKey(it.service, it.id)) }, { latestOpen(PostKey(it.service, it.user, it.id)) })
+            }
+            entry<FavoriteFolderKey> { key ->
+                FavoritesScreen(app, key.id, key.managing, { latestBack() },
+                    { id, manage -> latestOpen(FavoriteFolderKey(id, manage)) },
+                    { latestOpen(PostKey(it.service, it.user, it.id)) })
+            }
+            entry<TransfersKey> { TransferScreen(app, container.downloads, openWork = { latestOpen(DownloadedWorkKey(it)) },
+                openVideo = { latestOpen(DownloadedVideoKey(it)) }, back = { latestBack() }) }
+            entry<DownloadedWorkKey> { key -> DownloadedWorkScreen(key.key, app, container.downloads,
+                openVideo = { latestOpen(DownloadedVideoKey(it)) }, back = { latestBack() }) }
+            entry<DownloadedVideoKey> { key ->
+                val result by produceState<Result<DownloadRow>?>(null, key.id) {
+                    value = runCatching { repo.dao.download(key.id) ?: error("文件暂不可用") }
+                }
+                if (result == null) StatusContent(true)
+                else result?.getOrNull()?.let {
+                    ReferenceVideo(RemoteFile(it.name, it.id), it.name, { latestBack() }, { latestBack() },
+                        Modifier.fillMaxSize(), mediaUri = it.destination, sourceLink = "", localPlayback = true)
+                } ?: StatusContent(false, "文件暂不可用")
+            }
             entry<LoginKey> { LoginScreen(app) { latestBack() } }
-            entry<SettingsKey> { SettingsScreen(app, latestDark, { app.action { repo.setDark(!latestDark) } }, { latestBack() }) }
+            entry<SettingsKey> { SettingsScreen(app, back = { latestBack() }) { latestOpen(SettingsSectionKey(it)) } }
+            entry<SettingsSectionKey> { key -> SettingsSectionScreen(key.section, app, latestDark, { app.action { repo.setDark(!latestDark) } }, { latestBack() }) }
         }
     }
     Surface(Modifier.fillMaxSize()) {

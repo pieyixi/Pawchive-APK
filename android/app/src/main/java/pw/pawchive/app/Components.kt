@@ -2,7 +2,13 @@ package pw.pawchive.app
 
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridScope
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.*
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.material.icons.Icons
@@ -13,6 +19,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInRoot
@@ -53,11 +61,12 @@ fun PagerTabStrip(labels: List<String>, pager: PagerState, tabWidth: Dp = 88.dp,
 }
 
 @Composable
-fun Page(title: String, onBack: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+fun Page(title: String, onBack: () -> Unit, actions: @Composable RowScope.() -> Unit = {}, content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
             Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(end = 16.dp).testTag("page_title"))
+            actions()
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         content()
@@ -150,46 +159,152 @@ private fun ReferenceFollow(selected: Boolean, onClick: () -> Unit, width: Dp, h
     }
 }
 @Composable
-@OptIn(ExperimentalMaterial3Api::class)
-fun WorkCard(post: Post, app: AppViewModel, showMenu: Boolean = true, onClick: () -> Unit) {
-    var menu by remember { mutableStateOf(false) }
-    if (menu) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        val sheetScope = rememberCoroutineScope()
-        val favorites by app.favorites.collectAsState()
-        val later by app.later.collectAsState()
-        val blocked by app.blocked.collectAsState()
-        ModalBottomSheet(onDismissRequest = { menu = false }, sheetState = sheetState, shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(
-                    (if (later.any { it.key == post.key }) "移出稍后再看" else "稍后再看") to { app.later(post) },
-                    (if (blocked.any { it.key == post.authorKey }) "取消屏蔽作者" else "屏蔽作者") to { app.block(post) },
-                    (if (favorites.any { it.key == post.key }) "取消收藏" else "收藏") to { app.favorite(post) }
-                ).forEach { (label, action) ->
-                    TextButton(onClick = { sheetScope.launch { sheetState.hide(); menu = false; action() } }, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp), shape = RoundedCornerShape(12.dp), colors = ButtonDefaults.textButtonColors(containerColor = MaterialTheme.colorScheme.surface)) { Text(label, fontSize = 16.sp) }
-                }
-            }
-        }
-    }
+internal fun BrowseGrid(
+    layout: HomeWorkLayout,
+    state: LazyGridState,
+    modifier: Modifier = Modifier,
+    works: Boolean = true,
+    content: LazyGridScope.() -> Unit,
+) {
+    val twoColumns = layout == HomeWorkLayout.TWO_COLUMNS
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(if (twoColumns) 2 else 1),
+        modifier = modifier.background(
+            if (works && twoColumns) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.background,
+        ),
+        state = state,
+        contentPadding = PaddingValues(if (twoColumns) 6.dp else 0.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(if (twoColumns) 12.dp else 0.dp),
+        content = content,
+    )
+}
+
+@Composable
+fun WorkCard(
+    post: Post,
+    app: AppViewModel,
+    showMenu: Boolean = true,
+    layout: HomeWorkLayout = HomeWorkLayout.TWO_COLUMNS,
+    selected: Boolean? = null,
+    onLongPress: (() -> Unit)? = null,
+    dragHandle: @Composable () -> Unit = {},
+    onClick: () -> Unit,
+) {
     var author by remember(post.authorKey) { mutableStateOf(post.user) }
     LaunchedEffect(post.authorKey) {
         runCatching { app.repo.author(post.service, post.user) }.onSuccess { author = it.name.ifBlank { post.user } }
             .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
     }
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(MaterialTheme.colorScheme.surface).clickable(onClick = onClick)) {
-        Box(Modifier.fillMaxWidth().aspectRatio(1.37f).clip(RoundedCornerShape(5.dp))) {
-            if (post.cover == null) PawCoverPlaceholder() else PreviewImage(post.cover, Modifier.fillMaxSize(), scale = ContentScale.Crop)
+    val trailing: @Composable () -> Unit = {
+        when {
+            selected != null -> dragHandle()
+            showMenu -> WorkMenuButton(post, app)
         }
+    }
+    if (layout == HomeWorkLayout.SIDE_COVER) {
+        SideWorkCard(post, author, onClick, selected = selected, onLongPress = onLongPress, trailing = trailing)
+        return
+    }
+    if (layout == HomeWorkLayout.LARGE_COVER) {
+        val creator = remember(post.authorKey, author) { Creator(id = post.user, service = post.service, name = author) }
+        val subtitle = remember(author, post.timestamp) {
+            listOf(author, displayTime(post.timestamp)).filter { it.isNotBlank() }.joinToString(" · ")
+        }
+        Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).testTag("work_large_cover")) {
+            Column(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 14.dp)) {
+                WorkCover(post, Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+                Row(Modifier.fillMaxWidth().padding(top = 9.dp), verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Avatar(creator, Modifier.size(36.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(post.title.ifBlank { "无标题" }, fontSize = 15.sp, lineHeight = 20.sp, maxLines = 2,
+                            overflow = TextOverflow.Ellipsis)
+                        Text(subtitle, Modifier.padding(top = 4.dp), fontSize = 12.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    trailing()
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
+        return
+    }
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(MaterialTheme.colorScheme.surface).clickable(onClick = onClick)) {
+        WorkCover(post, Modifier.fillMaxWidth().aspectRatio(1.37f))
         // Reserve exactly two title lines; no text can bleed into the author/footer area.
         Text(post.title.ifBlank { "无标题" }, fontSize = 14.sp, lineHeight = 21.sp, minLines = 2, maxLines = 2,
             overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth().padding(start = 5.dp, end = 5.dp, top = 8.dp))
         Row(Modifier.fillMaxWidth().padding(start = 5.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Outlined.PersonOutline, null, Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(author, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f).padding(start = 3.dp))
-            if (showMenu) Box {
-                IconButton(onClick = { menu = true }, modifier = Modifier.size(48.dp)) { Icon(Icons.Outlined.MoreVert, "作品菜单", Modifier.size(17.dp)) }
-            } else Spacer(Modifier.height(48.dp))
+            if (showMenu) trailing() else Spacer(Modifier.height(48.dp))
         }
+    }
+}
+
+@Composable
+@OptIn(ExperimentalFoundationApi::class)
+internal fun SideWorkCard(
+    post: Post,
+    byline: String,
+    onClick: () -> Unit,
+    selected: Boolean? = null,
+    onAuthor: (() -> Unit)? = null,
+    localCover: java.io.File? = null,
+    onLongPress: (() -> Unit)? = null,
+    endByline: String? = null,
+    endBylinePadding: Dp = 0.dp,
+    trailing: @Composable () -> Unit,
+) {
+    val interactions = remember { MutableInteractionSource() }
+    val pressed by interactions.collectIsPressedAsState()
+    val pressColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .10f)
+    val interaction = when {
+        selected != null -> Modifier.toggleable(selected, interactions, indication = null, role = Role.Checkbox) { onClick() }
+        onLongPress != null -> Modifier.combinedClickable(
+            interactions, indication = null, onLongClickLabel = "批量管理", onClick = onClick, onLongClick = onLongPress,
+        )
+        else -> Modifier.clickable(interactions, indication = null, onClick = onClick)
+    }
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).testTag("work_side_cover")) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 88.dp).clipToBounds().drawWithContent {
+            drawContent()
+            if (pressed) drawRect(pressColor)
+        }.then(interaction)
+            .padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(11.dp)) {
+                WorkCover(post, Modifier.size(116.dp, 66.dp), selected, localCover)
+                Column(Modifier.weight(1f)) {
+                    Text(post.title.ifBlank { "无标题" }, fontSize = 14.sp, lineHeight = 19.sp, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(4.dp))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(byline, modifier = Modifier.weight(1f, fill = endByline != null)
+                            .then(if (onAuthor != null) Modifier.quietClick(onClick = onAuthor) else Modifier),
+                            fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (endByline != null) Text(endByline, Modifier.padding(end = endBylinePadding), fontSize = 12.sp,
+                            maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            trailing()
+        }
+        HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
+    }
+}
+
+@Composable
+private fun WorkCover(post: Post, modifier: Modifier, selected: Boolean? = null, localCover: java.io.File? = null) {
+    Box(modifier.clip(RoundedCornerShape(5.dp))) {
+        val cover = remember(post) { post.cover }
+        if (localCover != null) AsyncImage(localCover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        else if (cover == null) PawCoverPlaceholder() else PreviewImage(cover, Modifier.fillMaxSize(), scale = ContentScale.Crop)
+        if (selected != null) BulkCheckMark(selected, Modifier.align(Alignment.TopStart).padding(5.dp))
     }
 }
 @Composable

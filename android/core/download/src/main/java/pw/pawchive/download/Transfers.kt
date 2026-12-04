@@ -9,6 +9,7 @@ import android.os.*
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.withLock
 import okhttp3.Request
 import pw.pawchive.data.*
 import java.io.File
@@ -38,6 +39,84 @@ object TransferRuntime {
 }
 
 class DownloadCoordinator(private val context: Context, private val repository: PawRepository) {
+    fun coverFor(work: DownloadWork): File = localWorkCover(context, work.key)
+    fun openableUri(destination: String): Uri = PublicWorkFiles(context).accessibleUri(Uri.parse(destination))
+
+    suspend fun enqueueWork(post: Post, files: List<RemoteFile>, original: Boolean = true): Int = withContext(Dispatchers.IO) {
+        val author = repository.dao.creatorsByKey(listOf(post.authorKey)).firstOrNull()?.name?.ifBlank { post.user } ?: post.user
+        workDownloadMutex.withLock {
+            val dao = repository.dao
+            val work = dao.downloadWork(post.key) ?: run {
+                val base = workFolder(post, author)
+                var folder = base
+                var suffix = 1
+                while (dao.hasDownloadFolder(folder)) folder = "$base (${++suffix})"
+                DownloadWork(post.key, folder, post.title.ifBlank { "无标题" }, author, post.cover?.thumbnail).also { dao.downloadWork(it) }
+            }
+            var scheduled = 0
+            for (file in files.distinctBy(RemoteFile::path)) {
+                val preview = !original && file.isImage
+                val url = if (preview) file.thumbnail else file.original
+                val existing = dao.matchingDownload(work.key, url)
+                if (existing != null) {
+                    if (existing.status == "queued" || existing.status == "running") continue
+                    if (existing.status == "complete") {
+                        val present = runCatching { context.contentResolver.openAssetFileDescriptor(Uri.parse(existing.destination), "r")?.use { true } ?: false }.getOrDefault(false)
+                        if (present) continue
+                        dao.removeDownloadRecord(existing.id)
+                    } else if (existing.status != "extracted") {
+                        schedule(existing.id)
+                        scheduled++
+                        continue
+                    }
+                }
+                val rawName = file.name.ifBlank { file.path.substringAfterLast('/') }
+                val name = if (preview) rawName.substringBeforeLast('.', rawName) + "（预览）." + file.extension else rawName
+                val output = PublicWorkFiles(context)
+                val (uri, storedName) = output.create(work.folder, cleanDownloadName(name, "文件"))
+                val row = DownloadRow(UUID.randomUUID().toString(), storedName, url, uri.toString(), postKey = work.key)
+                try { dao.download(row) } catch (error: Exception) {
+                    runCatching { output.delete(uri) }
+                    throw error
+                }
+                schedule(row.id)
+                scheduled++
+            }
+            scheduled
+        }
+    }
+
+    suspend fun extractArchive(row: DownloadRow, deleteOriginal: Boolean): Boolean =
+        extractWorkArchive(context, repository, row, deleteOriginal)
+
+    suspend fun deleteFiles(ids: Set<String>): Int = withContext(Dispatchers.IO) {
+        extractionMutex.withLock {
+            workDownloadMutex.withLock {
+                var failed = 0
+                for (id in ids) {
+                    try {
+                        val row = repository.dao.download(id) ?: continue
+                        if (row.status in setOf("running", "queued")) cancel(id)
+                        val uri = Uri.parse(row.destination)
+                        val removed = PublicWorkFiles(context).delete(uri)
+                        if (!removed) {
+                            val present = try {
+                                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+                            } catch (_: java.io.FileNotFoundException) { false }
+                            check(!present) { "无法删除文件" }
+                        }
+                        File(context.cacheDir, "transfers/$id.part").delete()
+                        repository.dao.removeDownloadRecord(id)
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        failed++
+                    }
+                }
+                failed
+            }
+        }
+    }
+
     suspend fun reconcileInterruptedTasks() {
         val scheduled = if (Build.VERSION.SDK_INT >= 34) context.getSystemService(JobScheduler::class.java).allPendingJobs.mapNotNull { it.extras.getString("id") }.toSet() else emptySet()
         repository.dao.unfinishedDownloads().filter { !TransferRuntime.running.containsKey(it.id) && it.id !in scheduled }.forEach {
@@ -71,15 +150,47 @@ class DownloadCoordinator(private val context: Context, private val repository: 
         repository.dao.download(id)?.takeUnless { it.status == "complete" }?.let {
             repository.dao.download(it.copy(status = "cancelled", error = null))
             File(context.cacheDir, "transfers/$id.part").delete()
-            if (Build.VERSION.SDK_INT >= 29 && Uri.parse(it.destination).authority == "media") context.contentResolver.delete(Uri.parse(it.destination), null, null)
+            if (it.postKey != null || Build.VERSION.SDK_INT >= 29 && Uri.parse(it.destination).authority == "media") {
+                runCatching { PublicWorkFiles(context).delete(Uri.parse(it.destination)) }
+            }
         }
     }
 }
 
 private class SourceChangedException : IOException("文件版本已变化，重试后将重新下载")
+internal const val AutomaticDownloadRetries = 3
+
+internal suspend fun downloadWithRetries(
+    pause: suspend (Long) -> Unit = { delay(it) },
+    attempt: suspend (index: Int, last: Boolean) -> Boolean,
+) {
+    for (index in 0..AutomaticDownloadRetries) {
+        val last = index == AutomaticDownloadRetries
+        if (attempt(index, last) || last) return
+        pause(900L shl index)
+    }
+}
+
 private suspend fun transfer(context: Context, id: String, progress: (Notification) -> Unit) = withContext(Dispatchers.IO) {
+    try {
+        downloadWithRetries { retry, last -> transferAttempt(context, id, retry, last, progress) }
+    } catch (cancelled: CancellationException) {
+        withContext(NonCancellable) {
+            val dao = TransferRuntime.repository.dao
+            dao.download(id)?.takeIf { it.status in setOf("queued", "running") }?.let {
+                dao.download(it.copy(status = "paused", error = "下载已暂停"))
+            }
+        }
+        throw cancelled
+    }
+}
+
+private suspend fun transferAttempt(
+    context: Context, id: String, retry: Int, last: Boolean, progress: (Notification) -> Unit,
+): Boolean {
     val repo = TransferRuntime.repository
-    var row = repo.dao.download(id) ?: return@withContext
+    var row = repo.dao.download(id) ?: return true
+    if (row.status == "cancelled" || row.status == "complete") return true
     val partial = File(context.cacheDir, "transfers/$id.part").apply { parentFile!!.mkdirs() }
     try {
         row = row.copy(status = "running", error = null); repo.dao.download(row)
@@ -99,6 +210,7 @@ private suspend fun transfer(context: Context, id: String, progress: (Notificati
             repo.dao.download(row)
             opened = open()
         }
+        var mediaType: String? = null
         opened.requireSuccess().use { response ->
             val etag = response.header("ETag")
             if (response.code == 206) {
@@ -106,6 +218,7 @@ private suspend fun transfer(context: Context, id: String, progress: (Notificati
                 if (start != offset || (row.etag != null && etag != row.etag)) throw SourceChangedException()
             } else { offset = 0; partial.delete() }
             val body = response.body ?: throw IOException("空文件响应")
+            mediaType = body.contentType()?.let { "${it.type}/${it.subtype}" }
             val total = body.contentLength().takeIf { it >= 0 }?.plus(offset) ?: -1
             row = row.copy(bytes = offset, total = total, etag = etag); repo.dao.download(row)
             var last = 0L
@@ -129,16 +242,37 @@ private suspend fun transfer(context: Context, id: String, progress: (Notificati
         currentCoroutineContext().ensureActive()
         context.contentResolver.openOutputStream(Uri.parse(row.destination), "wt")?.use { output -> partial.inputStream().use { it.copyTo(output) } }
             ?: throw IOException("无法写入所选位置")
-        if (Build.VERSION.SDK_INT >= 29 && Uri.parse(row.destination).authority == "media") {
+        if (row.postKey != null) {
+            val uri = Uri.parse(row.destination)
+            val previewType = mediaType?.takeIf { row.url.startsWith("https://img.pawchive.pw/thumbnail/") && it.startsWith("image/") }
+            if (Build.VERSION.SDK_INT >= 29 && uri.authority == "media" && previewType != null) {
+                val extension = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(previewType)
+                val name = extension?.let { row.name.substringBeforeLast('.') + "." + it } ?: row.name
+                context.contentResolver.update(uri, ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, previewType)
+                    if (name != row.name) put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
+                }, null, null)
+                row = row.copy(name = context.contentResolver.query(uri, arrayOf(android.provider.MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)
+                    ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: name)
+            }
+            PublicWorkFiles(context).publish(Uri.parse(row.destination))
+            repo.dao.downloadWork(row.postKey!!)?.let { work ->
+                withTimeoutOrNull(4_000) { saveWorkCover(context, repo, work) }
+                runCatching { saveWorkCoverFallback(context, work, partial, mediaType ?: PublicWorkFiles.mime(row.name)) }
+            }
+        } else if (Build.VERSION.SDK_INT >= 29 && Uri.parse(row.destination).authority == "media") {
             context.contentResolver.update(Uri.parse(row.destination), ContentValues().apply { put("is_pending", 0) }, null, null)
         }
         partial.delete(); repo.dao.download(row.copy(status = "complete", bytes = row.bytes, error = null))
-    } catch (e: CancellationException) {
-        withContext(NonCancellable) { repo.dao.download(row.copy(status = "paused", error = "下载已暂停")) }
-        throw e
+        return true
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         if (e is SourceChangedException) { partial.delete(); row = row.copy(bytes = 0, etag = null) }
-        repo.dao.download(row.copy(status = "failed", error = e.message ?: "下载失败"))
+        repo.dao.download(row.copy(
+            status = if (last) "failed" else "running",
+            error = if (last) e.message ?: "下载失败" else "正在自动重试（${retry + 1}/$AutomaticDownloadRetries）",
+        ))
+        return false
     }
 }
 

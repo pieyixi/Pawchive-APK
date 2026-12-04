@@ -29,22 +29,46 @@ data class ReaderPageInfo(val width: Int = 0, val height: Int = 0) {
     val fitsSpread get() = width == 0 || (height >= width && height <= width * 3)
 }
 
-class PreviewReaderSource(private val context: Context, val files: List<RemoteFile>, private val transport: okhttp3.OkHttpClient? = null, directory: File? = null) {
+class PreviewReaderSource(private val context: Context, val files: List<RemoteFile>, private val transport: okhttp3.OkHttpClient? = null, directory: File? = null,
+    private val localPages: List<Uri> = emptyList()) {
     val cachedPages = MutableStateFlow<Set<Int>>(emptySet())
-    private val client = transport ?: siteClient()
+    private val connection = lazy { transport ?: siteClient() }
+    private val client by connection
     val cacheFolder = (directory ?: File(context.cacheDir, "reader-pages")).apply { mkdirs() }
     private val locks = Array(64) { Mutex() }
     private val gate = Semaphore(3)
     private val dimensions = ConcurrentHashMap<Int, ReaderPageInfo>()
     @Volatile private var pinned = emptySet<String>()
     fun info(index: Int) = dimensions[index] ?: ReaderPageInfo()
-    fun close() { CoroutineScope(Dispatchers.IO).launch { runCatching { client.dispatcher.cancelAll(); client.connectionPool.evictAll() } } }
-    fun pin(pages: List<Int>) { pinned = pages.flatMap { i -> listOf(key(files[i].thumbnail), key(files[i].original)) }.toSet() }
+    fun close() {
+        if (connection.isInitialized()) CoroutineScope(Dispatchers.IO).launch {
+            runCatching { client.dispatcher.cancelAll(); client.connectionPool.evictAll() }
+        }
+    }
+    fun pin(pages: List<Int>) {
+        pinned = pages.flatMap { i ->
+            localPages.getOrNull(i)?.let { listOf(key(it.toString())) }
+                ?: listOf(key(files[i].thumbnail), key(files[i].original))
+        }.toSet()
+    }
     private fun key(url: String) = MessageDigest.getInstance("SHA-256").digest(url.toByteArray()).joinToString("") { "%02x".format(it) }
+
+    suspend fun pageUri(index: Int, original: Boolean): Uri {
+        val local = localPages.getOrNull(index) ?: return Uri.fromFile(pageFile(index, original))
+        if (dimensions[index] == null) withContext(Dispatchers.IO) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(local)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            check(bounds.outWidth > 0 && bounds.outHeight > 0) { "已下载的图片无法读取" }
+            dimensions[index] = ReaderPageInfo(bounds.outWidth, bounds.outHeight)
+            cachedPages.update { it + index }
+        }
+        return local
+    }
 
     suspend fun pageFile(index: Int, original: Boolean): File = withContext(Dispatchers.IO) {
         val file = files[index]
-        val url = if (original) file.original else file.thumbnail
+        val local = localPages.getOrNull(index)
+        val url = local?.toString() ?: if (original) file.original else file.thumbnail
         val name = key(url)
         locks[(name.hashCode() and Int.MAX_VALUE) % locks.size].withLock {
             val target = File(cacheFolder, name)
@@ -53,18 +77,23 @@ class PreviewReaderSource(private val context: Context, val files: List<RemoteFi
                 val temp = File(cacheFolder, "$name.${UUID.randomUUID()}.tmp")
                 try {
                     // Reuse the exact thumbnail already fetched on the detail page when possible.
-                    val snapshot = SingletonImageLoader.get(context).diskCache?.openSnapshot(url)
-                    if (snapshot != null) snapshot.use { it.data.toFile().inputStream().use { input -> temp.outputStream().use { out -> input.copyTo(out) } } }
-                    else gate.withPermit {
-                        client.newCall(Request.Builder().url(url).build()).await().requireSuccess().use { response ->
-                            response.body!!.byteStream().use { input -> temp.outputStream().use { output ->
-                                val buffer = ByteArray(65536)
-                                while (true) {
-                                    currentCoroutineContext().ensureActive()
-                                    val count = input.read(buffer); if (count < 0) break
-                                    output.write(buffer, 0, count)
-                                }
-                            } }
+                    if (local != null) {
+                        context.contentResolver.openInputStream(local)?.use { input -> temp.outputStream().use { input.copyTo(it) } }
+                            ?: throw IOException("已下载的图片无法读取")
+                    } else {
+                        val snapshot = SingletonImageLoader.get(context).diskCache?.openSnapshot(url)
+                        if (snapshot != null) snapshot.use { it.data.toFile().inputStream().use { input -> temp.outputStream().use { out -> input.copyTo(out) } } }
+                        else gate.withPermit {
+                            client.newCall(Request.Builder().url(url).build()).await().requireSuccess().use { response ->
+                                response.body!!.byteStream().use { input -> temp.outputStream().use { output ->
+                                    val buffer = ByteArray(65536)
+                                    while (true) {
+                                        currentCoroutineContext().ensureActive()
+                                        val count = input.read(buffer); if (count < 0) break
+                                        output.write(buffer, 0, count)
+                                    }
+                                } }
+                            }
                         }
                     }
                     require(temp.length() > 0) { "图片响应为空" }

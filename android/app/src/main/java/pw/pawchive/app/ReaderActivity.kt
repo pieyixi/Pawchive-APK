@@ -1,29 +1,23 @@
 package pw.pawchive.app
 
-import android.Manifest
 import android.content.*
-import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.*
-import android.provider.MediaStore
+import android.net.Uri
 import android.view.KeyEvent
-import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.*
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.*
-import kotlinx.serialization.*
+import kotlinx.coroutines.flow.first
 import pw.pawchive.data.*
 import pw.pawchive.media.reader.*
 
@@ -37,6 +31,8 @@ class ReaderActivity : ComponentActivity() {
             .setComponent(ComponentName(BuildConfig.APPLICATION_ID, ReaderActivity::class.java.name))
             .putExtra("service", service).putExtra("user", user).putExtra("post", post).putExtra("page", page)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        fun downloadedIntent(context: Context, row: DownloadRow) = Intent(context, ReaderActivity::class.java)
+            .putExtra("downloadId", row.id)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -45,17 +41,35 @@ class ReaderActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         appearanceWindow.awaitFirstComposition()
         val repository = container.repository
-        val service = intent.getStringExtra("service") ?: return finish()
-        val user = intent.getStringExtra("user") ?: return finish()
-        val postId = intent.getStringExtra("post") ?: return finish()
+        val downloadId = intent.getStringExtra("downloadId")
+        val service = intent.getStringExtra("service").orEmpty()
+        val user = intent.getStringExtra("user").orEmpty()
+        val postId = intent.getStringExtra("post").orEmpty()
+        if (downloadId == null && (service.isEmpty() || user.isEmpty() || postId.isEmpty())) return finish()
         val initialPage = intent.getIntExtra("page", 0)
         setContent {
             val appearance by repository.appearance.state.collectAsStateWithLifecycle()
             val settings by repository.readerSettings.collectAsStateWithLifecycle<ReaderSettings?>(null)
             var post by remember { mutableStateOf<Post?>(null) }
+            var localPages by remember { mutableStateOf(emptyList<Uri>()) }
+            var localStart by remember { mutableIntStateOf(0) }
             var error by remember { mutableStateOf<String?>(null) }
-            LaunchedEffect(service, user, postId) {
-                try { post = repository.cachedPosts("post:$service:$user:$postId").firstOrNull() ?: repository.post(service, user, postId) }
+            LaunchedEffect(service, user, postId, downloadId) {
+                try {
+                    if (downloadId == null) {
+                        post = repository.cachedPosts("post:$service:$user:$postId").firstOrNull() ?: repository.post(service, user, postId)
+                    } else {
+                        val selected = repository.dao.download(downloadId) ?: error("下载记录不存在")
+                        val rows = sortDownloadedFiles(repository.dao.downloads().first().filter {
+                            (if (selected.postKey == null) it.id == selected.id else it.postKey == selected.postKey) &&
+                                it.status == "complete" && downloadKind(it) == DownloadKind.IMAGE
+                        })
+                        localStart = rows.indexOfFirst { it.id == selected.id }.coerceAtLeast(0)
+                        localPages = rows.map { Uri.parse(it.destination) }
+                        val title = selected.postKey?.let { repository.dao.downloadWork(it)?.title } ?: selected.name
+                        post = Post(selected.id, "", "", title, attachments = rows.map { RemoteFile(it.name, "/${it.id}") })
+                    }
+                }
                 catch (e: Exception) { if (e is CancellationException) throw e; error = e.message }
             }
             val loaded = appearance ?: return@setContent
@@ -64,59 +78,26 @@ class ReaderActivity : ComponentActivity() {
                 appearanceWindow.apply(dark, loaded.dark)
             }
             PawTheme(dark) {
-                val save = rememberSaveAction(container)
+                val download = rememberWorkDownload(container.downloads) { message -> Toast.makeText(this, message, Toast.LENGTH_SHORT).show() }
                 val ready = post
                 if (ready != null && settings != null && ready.images.isNotEmpty()) {
                     val initialSettings = remember { settings!! }
                     CompositionLocalProvider(LocalVolumePageTurn provides volume) {
-                        ReaderScreen(ready.title, remember(ready) { ready.images }, initialPage, initialSettings,
+                        ReaderScreen(ready.title, remember(ready) { ready.images }, if (downloadId == null) initialPage else localStart, initialSettings,
                             onSettingsChange = { value -> lifecycleScope.launch { repository.setReaderSettings(value) } },
-                            onProgress = { page -> lifecycleScope.launch(Dispatchers.IO) { repository.dao.metadata(Metadata("reader:$service:$user:$postId", page.toString())) } },
-                            onBack = { finish() }, onSave = save,
+                            onProgress = { page ->
+                                if (downloadId == null) lifecycleScope.launch(Dispatchers.IO) {
+                                    repository.dao.metadata(Metadata("reader:$service:$user:$postId", page.toString()))
+                                }
+                            },
+                            onBack = { finish() }, onDownload = { files, original -> download(ready, files, original) },
                             timerDialog = { initial, onConfirm, onDismiss ->
                                 ReaderTimerDialog("自动翻页间隔（秒）", 1..60, initial, onConfirm, onDismiss)
-                            })
+                            }, localPages = localPages)
                     }
                 } else if (error != null) Page("图片阅读", { finish() }) { StatusContent(false, error) }
                 else if (ready != null && ready.images.isEmpty()) Page("图片阅读", { finish() }) { StatusContent(false, "没有图片") }
                 else Box(Modifier.fillMaxSize().background(androidx.compose.material3.MaterialTheme.colorScheme.background).safeDrawingPadding()) { StatusContent(true) }
-            }
-        }
-    }
-
-    @Composable
-    private fun rememberSaveAction(container: AppContainer): (RemoteFile, Boolean) -> Unit {
-        var pending by rememberSaveable { mutableStateOf<String?>(null) }
-        val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
-        fun enqueue(file: RemoteFile, uri: Uri) {
-            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
-            lifecycleScope.launch {
-                try { container.downloads.enqueue(file, uri); Toast.makeText(this@ReaderActivity, "已加入下载任务", Toast.LENGTH_SHORT).show() }
-                catch (e: Exception) { if (e is CancellationException) throw e; Toast.makeText(this@ReaderActivity, e.message ?: "保存失败", Toast.LENGTH_LONG).show() }
-            }
-        }
-        val picker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/*")) { uri ->
-            val file = pending?.let { wireJson.decodeFromString<RemoteFile>(it) }; pending = null
-            if (uri != null && file != null) {
-                runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
-                enqueue(file, uri)
-            }
-        }
-        return { file, choose ->
-            val name = file.name.ifBlank { file.path.substringAfterLast('/') }.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(180)
-            if (choose || Build.VERSION.SDK_INT < 29) { pending = wireJson.encodeToString(file); picker.launch(name) }
-            else lifecycleScope.launch {
-                try {
-                    val uri = withContext(Dispatchers.IO) {
-                        contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, ContentValues().apply {
-                            put(MediaStore.Images.Media.DISPLAY_NAME, name)
-                            put(MediaStore.Images.Media.MIME_TYPE, MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension) ?: "image/jpeg")
-                            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Pawchive")
-                            put(MediaStore.Images.Media.IS_PENDING, 1)
-                        })
-                    } ?: error("无法创建图片")
-                    enqueue(file, uri)
-                } catch (e: Exception) { if (e is CancellationException) throw e; Toast.makeText(this@ReaderActivity, e.message ?: "保存失败", Toast.LENGTH_LONG).show() }
             }
         }
     }

@@ -41,8 +41,9 @@ fun ReaderSpread(source: PreviewReaderSource, pages: List<Int>, originalPage: In
     val image by produceState<SpreadImage>(SpreadImage.Loading, source, pages, originalPage, retry) {
         value = SpreadImage.Loading
         try {
-            val images = pages.map { source.pageFile(it, it == originalPage) }
-            value = SpreadImage.Ready(source.spreadImage(pages, images))
+            val uri = if (pages.size == 1) source.pageUri(pages.first(), originalPage == pages.first())
+                else source.spreadImage(pages, pages.map { source.pageFile(it, it == originalPage) })
+            value = SpreadImage.Ready(uri)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             value = SpreadImage.Failed(e.message ?: "图片暂不可用")

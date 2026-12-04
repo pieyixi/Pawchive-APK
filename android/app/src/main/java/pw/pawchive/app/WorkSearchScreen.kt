@@ -82,6 +82,7 @@ internal fun WorkSearchScreen(vm: HomeViewModel, app: AppViewModel, active: Bool
     val filters by vm.filters.collectAsStateWithLifecycle()
     val state by vm.state.collectAsStateWithLifecycle()
     val blocked by app.blocked.collectAsStateWithLifecycle()
+    val workLayout by app.homeWorkLayout.collectAsStateWithLifecycle()
     var draft by rememberSaveable { mutableStateOf(query) }
     var firstOpen by rememberSaveable { mutableStateOf(true) }
     var editingText by rememberSaveable { mutableStateOf(query.isEmpty()) }
@@ -234,10 +235,11 @@ internal fun WorkSearchScreen(vm: HomeViewModel, app: AppViewModel, active: Bool
                         }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     }
-                    if (posts.isEmpty()) {
+                    val layout = workLayout
+                    if (posts.isEmpty() || layout == null) {
                         Box(Modifier.fillMaxSize().testTag("work_search_status"), contentAlignment = Alignment.Center) {
                             when {
-                                state.loading -> StatusContent(true)
+                                state.loading || layout == null -> StatusContent(true)
                                 state.error != null -> StatusContent(false, state.error) { vm.load(false, force = true) }
                                 else -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     StatusContent(false, "没有匹配结果")
@@ -245,11 +247,8 @@ internal fun WorkSearchScreen(vm: HomeViewModel, app: AppViewModel, active: Bool
                                 }
                             }
                         }
-                    } else LazyVerticalGrid(GridCells.Fixed(2), Modifier.fillMaxSize().imePadding()
-                        .background(MaterialTheme.colorScheme.surfaceVariant).testTag("work_search_results"),
-                        state = grid, contentPadding = PaddingValues(6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        items(posts, key = { it.key }) { post -> WorkCard(post, app) { openPost(post) } }
+                    } else BrowseGrid(layout, grid, Modifier.fillMaxSize().imePadding().testTag("work_search_results")) {
+                        items(posts, key = { it.key }) { post -> WorkCard(post, app, layout = layout) { openPost(post) } }
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             when {
                                 state.loading -> StatusContent(true)

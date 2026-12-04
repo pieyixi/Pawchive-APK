@@ -2,6 +2,7 @@ package pw.pawchive.app
 
 import androidx.lifecycle.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import pw.pawchive.data.*
 
@@ -21,22 +22,46 @@ class AppViewModel(val repo: PawRepository) : ViewModel() {
     }
     val follows = repo.followed().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     fun unblock(author: Creator) = action("block:${author.key}") { repo.blockAuthor(author, false); messages.emit("已取消屏蔽") }
-    val favorites = repo.collected("favorite").stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val favoriteLibrary = repo.favoriteLibrary().stateIn(viewModelScope, SharingStarted.Eagerly, FavoriteLibrary())
+    val favorites = favoriteLibrary.map { it.entries.map(FavoriteEntry::post) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val history = repo.collected("history").stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val feed = repo.feed().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val transfers = repo.dao.downloads().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val downloadWorks = repo.dao.downloadWorks().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val deleteArchiveAfterExtract = repo.deleteArchiveAfterExtract.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
     val messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val hideMediaLessWorks = repo.hideMediaLessWorks.stateIn(viewModelScope, SharingStarted.Eagerly, false)
     val hideSuspectedNovels = repo.hideSuspectedNovels.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    private val requestedWorkLayout = MutableStateFlow<HomeWorkLayout?>(null)
+    private val workLayoutWrites = Channel<HomeWorkLayout>(Channel.CONFLATED)
+    val homeWorkLayout = combine(repo.homeWorkLayout, requestedWorkLayout) { saved, requested -> requested ?: saved }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val compactFeed = repo.compactFeed.stateIn(viewModelScope, SharingStarted.Eagerly, null)
     val feedPulse = MutableStateFlow(0)
     val scrollToTop = MutableSharedFlow<Int>(extraBufferCapacity = 1)
     private var feedJob: Job? = null
     private val pendingActions = mutableSetOf<String>()
     init {
+        viewModelScope.launch {
+            for (layout in workLayoutWrites) {
+                try {
+                    repo.setHomeWorkLayout(layout)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    requestedWorkLayout.compareAndSet(layout, null)
+                    messages.emit(e.message ?: "无法保存作品布局")
+                }
+            }
+        }
         viewModelScope.launch { repo.account.filter { !it.restoring }.map { it.owner }.distinctUntilChanged().collect {
             feedJob?.cancelAndJoin()
             repo.feedStatus.value = FeedStatus()
         } }
+    }
+    fun setWorkLayout(layout: HomeWorkLayout) {
+        requestedWorkLayout.value = layout
+        workLayoutWrites.trySend(layout)
     }
     fun refreshFeed(manual: Boolean = true) {
         if (feedJob?.isActive == true) return
@@ -50,7 +75,20 @@ class AppViewModel(val repo: PawRepository) : ViewModel() {
         }
     }
     fun follow(author: Creator) = action("follow:${author.key}") { repo.follow(author, follows.value.none { it.key == author.key }) }
-    fun favorite(post: Post) = action("favorite:${post.key}") { repo.favorite(post, favorites.value.none { it.key == post.key }) }
+    fun saveFavorite(owner: String, post: Post, folder: String?) = action("favorite:${post.key}") {
+        repo.favorite(post, folder != null, folder, owner)
+    }
+    fun moveFavorites(owner: String, from: String, to: String, posts: Set<String>) = action("move-favorites") {
+        repo.moveFavorites(owner, from, to, posts)
+        messages.emit("已移动收藏")
+    }
+    fun removeFavorites(owner: String, posts: List<Post>) = action("remove-favorites") {
+        posts.forEach { repo.favorite(it, false, owner = owner) }
+        messages.emit("已取消收藏")
+    }
+    fun reorderFavorites(owner: String, folder: String, keys: List<String>) = action {
+        repo.reorderFavorites(owner, folder, keys)
+    }
 }
 
 data class HomeState(val creators: List<Creator> = emptyList(), val posts: List<Post> = emptyList(), val loading: Boolean = false, val more: Boolean = true, val error: String? = null)
@@ -257,18 +295,35 @@ data class DetailState(val post: Post? = null, val creator: Creator? = null, val
 class DetailViewModel(private val repo: PawRepository, val service: String, val user: String, val id: String) : ViewModel() {
     val state = MutableStateFlow(DetailState())
     private var request: Job? = null
+    private var historyRecorded = false
     init { load() }
+    private fun recordHistory(post: Post) {
+        if (historyRecorded) return
+        historyRecorded = true
+        viewModelScope.launch {
+            val owner = repo.account.first { !it.restoring }.owner
+            try { repo.history(post, owner) }
+            catch (e: Exception) {
+                if (e is CancellationException) throw e
+                historyRecorded = false
+            }
+        }
+    }
     fun load() {
         if (request?.isActive == true) return
         request = viewModelScope.launch {
             state.value = state.value.copy(error = null)
             try {
                 val cached = repo.cachedPosts("post:$service:$user:$id").firstOrNull()
-                if (cached != null) state.value = state.value.copy(post = cached)
+                if (cached != null) {
+                    state.value = state.value.copy(post = cached)
+                    recordHistory(cached)
+                }
                 val post = withTimeoutOrNull(20_000) { repo.post(service, user, id) }
                     ?: throw java.io.IOException("作品加载超时，请重试")
                 // The author's profile should not block access to the work or media.
                 state.value = state.value.copy(post = post)
+                recordHistory(post)
                 val creator = withTimeoutOrNull(8_000) {
                     try { repo.author(service, user) }
                     catch (e: Exception) { if (e is CancellationException) throw e; null }
