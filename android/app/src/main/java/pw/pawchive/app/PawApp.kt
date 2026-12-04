@@ -42,9 +42,9 @@ import pw.pawchive.media.*
 @Serializable data object FeedKey : NavKey
 @Serializable data object MineKey : NavKey
 @Serializable data class AuthorKey(val service: String, val user: String) : NavKey
-@Serializable data class PostKey(val service: String, val user: String, val post: String) : NavKey
-@Serializable data class VideoKey(val service: String, val user: String, val post: String, val page: Int) : NavKey
-@Serializable data class FilesKey(val service: String, val user: String, val post: String) : NavKey
+@Serializable data class PostKey(val service: String, val user: String, val post: String, val cover: RemoteFile? = null) : NavKey
+@Serializable data class VideoKey(val service: String, val user: String, val post: String, val page: Int, val cover: RemoteFile? = null) : NavKey
+@Serializable data class FilesKey(val service: String, val user: String, val post: String, val cover: RemoteFile? = null) : NavKey
 @Serializable data class CollectionKey(val kind: String) : NavKey
 @Serializable data class FavoriteFolderKey(val id: String, val managing: Boolean = false) : NavKey
 @Serializable data object TransfersKey : NavKey
@@ -138,17 +138,18 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
             entry<MineKey> { RootDestination(2, selectTab, container.navigationIcons) { MineScreen(app, latestDark, { app.action { repo.setDark(!latestDark) } }, { latestOpen(it) }) } }
             entry<AuthorKey> { key ->
                 val vm: AuthorViewModel = viewModel(factory = vmFactory { AuthorViewModel(repo, key.service, key.user) })
-                AuthorScreen(vm, app, { latestBack() }, { latestOpen(PostKey(it.service, it.user, it.id)) },
+                AuthorScreen(vm, app, { latestBack() }, { latestOpen(PostKey(it.service, it.user, it.id, it.cover)) },
                     { latestOpen(AuthorKey(it.service, it.id)) })
             }
             entry<PostKey> { key ->
                 val vm: DetailViewModel = viewModel(factory = vmFactory { DetailViewModel(repo, key.service, key.user, key.post) })
                 DetailScreen(vm, app, { latestBack() }, { latestOpen(AuthorKey(key.service, key.user)) },
                     { context.startActivity(ReaderActivity.intent(context, key.service, key.user, key.post, it)) },
-                    { latestOpen(VideoKey(key.service, key.user, key.post, it)) }, { latestOpen(FilesKey(key.service, key.user, key.post)) }, { latestHome() })
+                    { latestOpen(VideoKey(key.service, key.user, key.post, it, key.cover)) },
+                    { latestOpen(FilesKey(key.service, key.user, key.post, key.cover)) }, { latestHome() })
             }
-            entry<VideoKey> { key -> MediaDestination(repo, key.service, key.user, key.post) { post -> post.videos.getOrNull(key.page)?.let { file -> ReferenceVideo(file,post.title,{latestBack()},{latestHome()},Modifier.fillMaxSize(),onLater={app.later(post)},onDownload={latestOpen(FilesKey(key.service,key.user,key.post))}) } } }
-            entry<FilesKey> { key -> Page("下载文件", { latestBack() }) { MediaDestination(repo, key.service, key.user, key.post) { FilesScreen(it) { file -> latestDownload(it, listOf(file), true) } } } }
+            entry<VideoKey> { key -> MediaDestination(repo, key.service, key.user, key.post) { post -> post.videos.getOrNull(key.page)?.let { file -> ReferenceVideo(file,post.title,{latestBack()},{latestHome()},Modifier.fillMaxSize(),onLater={app.later(post)},onDownload={latestOpen(FilesKey(key.service,key.user,key.post,key.cover))}) } } }
+            entry<FilesKey> { key -> Page("下载文件", { latestBack() }) { MediaDestination(repo, key.service, key.user, key.post) { FilesScreen(it) { file -> latestDownload(it, listOf(file), true, key.cover) } } } }
             entry<CollectionKey> { key ->
                 if (key.kind == "favorite") FavoritesScreen(app, null, false, { latestBack() },
                     { id, manage -> latestOpen(FavoriteFolderKey(id, manage)) },

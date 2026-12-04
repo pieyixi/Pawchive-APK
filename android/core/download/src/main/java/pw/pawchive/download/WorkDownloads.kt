@@ -4,8 +4,6 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Paint
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -16,9 +14,12 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import okhttp3.Request
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import pw.pawchive.data.*
+import pw.pawchive.media.loadArtworkPreview
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -115,6 +116,25 @@ internal class PublicWorkFiles(private val context: Context, private val private
         }
     }
 
+    fun hasFileAt(uri: Uri, directory: String, name: String): Boolean {
+        if (uri.scheme == "file") {
+            if (File(requireNotNull(uri.path)).canonicalFile != File(File(directoryRoot, directory), name).canonicalFile) return false
+        } else if (Build.VERSION.SDK_INT >= 29 && uri.authority == "media") {
+            val atPath = resolver.query(uri, arrayOf(MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.DISPLAY_NAME),
+                null, null, null)?.use {
+                it.moveToFirst() && it.getString(0) == "$root/$directory/" && it.getString(1) == name
+            } ?: false
+            if (!atPath) return false
+        } else return false
+        return isReadable(uri)
+    }
+
+    fun isReadable(uri: Uri): Boolean = try {
+        resolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+    } catch (_: FileNotFoundException) {
+        false
+    }
+
     fun delete(uri: Uri, workDirectory: String? = null): Boolean {
         val deleted = if (uri.scheme == "file") File(requireNotNull(uri.path)).delete()
             else resolver.delete(uri, null, null) > 0
@@ -140,51 +160,51 @@ internal class PublicWorkFiles(private val context: Context, private val private
     }
 }
 
-private fun coverFile(context: Context, key: String): File {
+private fun coverFile(context: Context, key: String, suffix: String): File {
     val hash = MessageDigest.getInstance("SHA-256").digest(key.toByteArray()).joinToString("") { "%02x".format(it) }
-    return File(context.filesDir, "download-covers/$hash")
+    return File(context.filesDir, "download-covers/$hash$suffix")
 }
 
-internal fun localWorkCover(context: Context, key: String): File = coverFile(context, key)
+internal fun localWorkCover(context: Context, key: String): File? =
+    coverFile(context, key, ".jpg").takeIf(File::isFile) ?: coverFile(context, key, "").takeIf(File::isFile)
 
-internal suspend fun saveWorkCover(context: Context, repo: PawRepository, work: DownloadWork) {
-    val url = work.cover ?: return
-    val target = coverFile(context, work.key)
-    if (target.isFile) return
+private val coverLocks = Array(16) { Mutex() }
+private val artworkGate = Semaphore(2)
+private fun artworkLock(key: String) = coverLocks[(key.hashCode() and Int.MAX_VALUE) % coverLocks.size]
+
+internal suspend fun saveWorkCover(context: Context, repo: PawRepository, work: DownloadWork): File? =
+    artworkLock(work.key).withLock {
+        // Older versions wrote paw placeholders under the extensionless name.
+        val target = coverFile(context, work.key, ".jpg")
+        if (target.isFile) return@withLock target
+        try {
+            val source = repo.downloadedArtwork(work.key) ?: repo.cachedDownloadArtwork(work.key)
+            if (source == null && work.cover.isNullOrBlank()) return@withLock null
+            val image = artworkGate.withPermit { loadArtworkPreview(context, work.cover, source) }
+                ?: return@withLock null
+            writeCover(target, image)
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            null
+        }
+    }
+
+private fun writeCover(target: File, image: Bitmap): File? {
     val temp = File(target.parentFile, UUID.randomUUID().toString())
     try {
         target.parentFile?.mkdirs()
-        repo.publicClient.newCall(Request.Builder().url(url).build()).await().requireSuccess().use { response ->
-            val body = response.body ?: return
-            if (response.header("Content-Type")?.startsWith("image/", ignoreCase = true) != true) return
-            body.byteStream().use { input ->
-                temp.outputStream().use { out ->
-                    val buffer = ByteArray(32 * 1024)
-                    var written = 0
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        written += count
-                        if (written > 8 * 1024 * 1024) return
-                        out.write(buffer, 0, count)
-                    }
-                }
-            }
-        }
-        if (temp.length() > 0) temp.renameTo(target)
-    } catch (error: Exception) {
-        if (error is CancellationException) throw error
+        return if (temp.outputStream().use { image.compress(Bitmap.CompressFormat.JPEG, 87, it) } &&
+            temp.renameTo(target)) target else null
     } finally {
         temp.delete()
     }
 }
 
-internal fun saveWorkCoverFallback(context: Context, work: DownloadWork, file: File, mime: String?) {
-    val target = coverFile(context, work.key)
-    if (target.isFile) return
-    val image = runCatching {
-        when {
+internal suspend fun saveWorkCoverFallback(context: Context, work: DownloadWork, file: File, mime: String?): Unit =
+    artworkLock(work.key).withLock {
+        val target = coverFile(context, work.key, ".jpg")
+        if (target.isFile) return@withLock
+        val image = when {
             mime?.startsWith("image/") == true -> {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(file.path, bounds)
@@ -200,24 +220,10 @@ internal fun saveWorkCoverFallback(context: Context, work: DownloadWork, file: F
                 } finally { retriever.release() }
             }
             else -> null
-        }
-    }.getOrNull() ?: Bitmap.createBitmap(320, 180, Bitmap.Config.ARGB_8888).also { bitmap ->
-        Canvas(bitmap).apply {
-            drawColor(0xFF303034.toInt())
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFCAA09B.toInt() }
-            drawOval(125f, 89f, 195f, 134f, paint)
-            drawOval(113f, 65f, 134f, 88f, paint)
-            drawOval(138f, 48f, 157f, 79f, paint)
-            drawOval(163f, 48f, 182f, 79f, paint)
-            drawOval(188f, 65f, 209f, 88f, paint)
+        } ?: return@withLock
+        try {
+            writeCover(target, image)
+        } finally {
+            image.recycle()
         }
     }
-    target.parentFile?.mkdirs()
-    val temp = File(target.parentFile, UUID.randomUUID().toString())
-    try {
-        if (temp.outputStream().use { image.compress(Bitmap.CompressFormat.JPEG, 87, it) } && !target.exists()) temp.renameTo(target)
-    } finally {
-        image.recycle()
-        temp.delete()
-    }
-}

@@ -45,11 +45,15 @@ class DownloadCoordinator internal constructor(
 ) {
     constructor(context: Context, repository: PawRepository) : this(context, repository, PublicWorkFiles(context))
 
-    fun coverFor(work: DownloadWork): File = localWorkCover(context, work.key)
+    fun coverFor(work: DownloadWork): File? = localWorkCover(context, work.key)
+    suspend fun recoverCover(work: DownloadWork): File? = withContext(Dispatchers.IO) {
+        withTimeoutOrNull(12_000) { saveWorkCover(context, repository, work) }
+    }
     fun openableUri(destination: String): Uri = storage.accessibleUri(Uri.parse(destination))
 
-    suspend fun enqueueWork(post: Post, files: List<RemoteFile>, original: Boolean = true): Int = withContext(Dispatchers.IO) {
+    suspend fun enqueueWork(post: Post, files: List<RemoteFile>, original: Boolean = true, coverHint: RemoteFile? = null): Int = withContext(Dispatchers.IO) {
         val author = repository.dao.creatorsByKey(listOf(post.authorKey)).firstOrNull()?.name?.ifBlank { post.user } ?: post.user
+        val artwork = coverHint ?: post.cover ?: repository.cachedDownloadArtwork(post.key)
         workDownloadMutex.withLock {
             val dao = repository.dao
             val work = dao.downloadWork(post.key) ?: run {
@@ -57,8 +61,9 @@ class DownloadCoordinator internal constructor(
                 var folder = base
                 var suffix = 1
                 while (dao.hasDownloadFolder(folder)) folder = "$base (${++suffix})"
-                DownloadWork(post.key, folder, post.title.ifBlank { "无标题" }, author, post.cover?.thumbnail).also { dao.downloadWork(it) }
+                DownloadWork(post.key, folder, post.title.ifBlank { "无标题" }, author, artwork?.thumbnail).also { dao.downloadWork(it) }
             }
+            if (artwork != null) repository.rememberDownloadArtwork(work, artwork)
             var scheduled = 0
             for (file in files.distinctBy(RemoteFile::path)) {
                 val preview = !original && file.isImage
@@ -91,7 +96,7 @@ class DownloadCoordinator internal constructor(
         }
     }
 
-    suspend fun extractArchive(row: DownloadRow, deleteOriginal: Boolean): Boolean =
+    suspend fun extractArchive(row: DownloadRow, deleteOriginal: Boolean): ArchiveExtractionResult =
         extractWorkArchive(context, repository, row, deleteOriginal, storage)
 
     suspend fun deleteFiles(ids: Set<String>): Int = withContext(Dispatchers.IO) {
@@ -264,7 +269,11 @@ private suspend fun transferAttempt(
             PublicWorkFiles(context).publish(Uri.parse(row.destination))
             repo.dao.downloadWork(row.postKey!!)?.let { work ->
                 withTimeoutOrNull(4_000) { saveWorkCover(context, repo, work) }
-                runCatching { saveWorkCoverFallback(context, work, partial, mediaType ?: PublicWorkFiles.mime(row.name)) }
+                try {
+                    saveWorkCoverFallback(context, work, partial, mediaType ?: PublicWorkFiles.mime(row.name))
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                }
             }
         } else if (Build.VERSION.SDK_INT >= 29 && Uri.parse(row.destination).authority == "media") {
             context.contentResolver.update(Uri.parse(row.destination), ContentValues().apply { put("is_pending", 0) }, null, null)

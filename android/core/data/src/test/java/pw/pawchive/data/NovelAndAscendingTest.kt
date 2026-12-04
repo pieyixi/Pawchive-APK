@@ -1,10 +1,12 @@
 package pw.pawchive.data
 
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.awaitCancellation
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.IOException
 
 class NovelAndAscendingTest {
     private val cover = RemoteFile("cover.jpg", "/cover.jpg")
@@ -21,6 +23,37 @@ class NovelAndAscendingTest {
         assertFalse(story(content = "<script>${"字".repeat(12000)}</script><p>正文</p>").isSuspectedNovel())
         assertFalse(story(title = "目录", content = "<p>${"目录链接".repeat(2000)}</p>").isSuspectedNovel())
         assertFalse(story(title = "公告").isSuspectedNovel())
+    }
+    @Test fun detailNetworkFailureKeepsTheIllustrationWithoutCachingAVerdict() = runTest {
+        val illustration = story(title = "插画", content = "")
+        assertTrue(illustration.novelCandidate)
+        val (keep, cache) = decideNovelVisibility(illustration, "qa", null) { throw IOException("offline") }
+        assertTrue(keep)
+        assertNull(cache)
+    }
+    @Test fun detailHttpFailureKeepsTheIllustrationWithoutCachingAVerdict() = runTest {
+        val illustration = story(title = "插画", content = "")
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(503))
+            val api = pawApi(siteClient(), server.url("/api/v1/").toString())
+            val (keep, cache) = decideNovelVisibility(illustration, "qa", null) {
+                api.post(illustration.service, illustration.user, illustration.id)
+            }
+            assertTrue(keep)
+            assertNull(cache)
+        }
+    }
+    @Test fun detailTimeoutKeepsTheIllustrationWithoutCachingAVerdict() = runTest {
+        val (keep, cache) = decideNovelVisibility(story(title = "插画", content = ""), "qa", null) {
+            awaitCancellation()
+        }
+        assertTrue(keep)
+        assertNull(cache)
+    }
+    @Test fun confirmedNovelIsHiddenAndCached() = runTest {
+        val (keep, cache) = decideNovelVisibility(story(content = ""), "qa", null) { story() }
+        assertFalse(keep)
+        assertTrue(wireJson.decodeFromString<NovelVerdict>(requireNotNull(cache).value).suspect)
     }
     @Test fun reversingPartialLastPageDoesNotStopPagination() = runTest {
         MockWebServer().use { server ->

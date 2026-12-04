@@ -50,6 +50,8 @@ interface PawDao {
     @Upsert suspend fun posts(rows: List<PostRow>)
     @Query("SELECT * FROM posts WHERE scope = :scope ORDER BY time DESC") fun watchPosts(scope: String): Flow<List<PostRow>>
     @Query("SELECT * FROM posts WHERE scope = :scope ORDER BY time DESC") suspend fun posts(scope: String): List<PostRow>
+    @Query("SELECT payload FROM posts WHERE `key` = :key AND scope IN (:scopes)")
+    suspend fun cachedPostPayloads(key: String, scopes: List<String>): List<String>
     @Query("SELECT * FROM posts WHERE scope = :scope ORDER BY time DESC LIMIT :limit OFFSET :offset")
     suspend fun postPage(scope: String, offset: Int, limit: Int = 50): List<PostRow>
     @Query("DELETE FROM posts WHERE scope = :scope") suspend fun clearPosts(scope: String)
@@ -95,15 +97,21 @@ interface PawDao {
     @Upsert suspend fun downloadFiles(rows: List<DownloadRow>)
     @Upsert suspend fun downloadWork(work: DownloadWork)
     @Query("SELECT * FROM download_works WHERE `key` = :key") suspend fun downloadWork(key: String): DownloadWork?
+    @Query("SELECT * FROM download_works WHERE `key` IN (:keys)")
+    suspend fun downloadWorksByKey(keys: List<String>): List<DownloadWork>
     @Query("SELECT * FROM download_works") fun downloadWorks(): Flow<List<DownloadWork>>
     @Query("SELECT EXISTS(SELECT 1 FROM download_works WHERE folder = :folder COLLATE NOCASE)") suspend fun hasDownloadFolder(folder: String): Boolean
     @Query("SELECT * FROM downloads WHERE postKey = :key AND url = :url AND status != 'cancelled' ORDER BY created DESC LIMIT 1")
     suspend fun matchingDownload(key: String, url: String): DownloadRow?
     @Query("UPDATE downloads SET status = 'extracted' WHERE id = :id AND status = 'complete'") suspend fun markArchiveExtracted(id: String)
-    @Transaction suspend fun finishExtraction(rows: List<DownloadRow>, marker: String) {
-        downloadFiles(rows)
-        metadata(Metadata(marker, "1"))
+    @Transaction suspend fun finishExtraction(rows: List<DownloadRow>, manifest: Metadata) {
+        if (rows.isNotEmpty()) downloadFiles(rows)
+        metadata(manifest)
     }
+    @Query("SELECT * FROM downloads WHERE postKey = :key AND status = 'complete' AND url = ''")
+    suspend fun extractedFilesForWork(key: String): List<DownloadRow>
+    @Query("SELECT id FROM downloads WHERE postKey = :key AND (name LIKE '%.zip' OR name LIKE '%.rar')")
+    suspend fun archiveIdsForWork(key: String): List<String>
     @Query("DELETE FROM downloads WHERE id = :id AND status NOT IN ('queued','running')") suspend fun removeDownloadRecord(id: String)
     @Query("DELETE FROM downloads WHERE status NOT IN ('queued','running')") suspend fun clearDownloadRecords()
     @Query("SELECT * FROM downloads WHERE id = :id") suspend fun download(id: String): DownloadRow?

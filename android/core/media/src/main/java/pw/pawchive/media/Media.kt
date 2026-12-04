@@ -28,6 +28,11 @@ import coil3.gif.AnimatedImageDecoder
 import coil3.gif.GifDecoder
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.ImageRequest
+import coil3.request.SuccessResult
+import coil3.request.allowHardware
+import coil3.size.Scale
+import coil3.toBitmap
 import kotlinx.coroutines.launch
 import me.saket.telephoto.zoomable.coil3.ZoomableAsyncImage
 import pw.pawchive.data.*
@@ -42,6 +47,24 @@ fun installImageLoader(context: Context) {
             .diskCache { DiskCache.Builder().directory(context.cacheDir.resolve("images").toOkioPath()).maxSizeBytes(256L * 1024 * 1024).build() }
             .build()
     }
+}
+
+/** Use the preview cache and the same video-frame fallback when keeping an offline cover. */
+suspend fun loadArtworkPreview(context: Context, thumbnail: String?, file: RemoteFile?): android.graphics.Bitmap? {
+    val loader = SingletonImageLoader.get(context)
+    suspend fun load(model: Any): android.graphics.Bitmap? {
+        val request = ImageRequest.Builder(context).data(model).size(480).scale(Scale.FIT)
+            .allowHardware(false).build()
+        val image = (loader.execute(request) as? SuccessResult)?.image ?: return null
+        val longest = maxOf(image.width, image.height, 480)
+        val width = (image.width.toLong() * 480 / longest).toInt().coerceAtLeast(1)
+        val height = (image.height.toLong() * 480 / longest).toInt().coerceAtLeast(1)
+        return image.toBitmap(width, height)
+    }
+    for (url in listOfNotNull(thumbnail, file?.thumbnail).distinct()) {
+        load(url)?.let { return it }
+    }
+    return if (file?.isVideo == true) firstVideoFrame(context, file)?.let { load(it) } else null
 }
 
 @Composable

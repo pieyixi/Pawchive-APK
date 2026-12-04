@@ -286,6 +286,7 @@ class AuthorViewModel(private val repo: PawRepository, val service: String, val 
                 state.value = state.value.copy(posts = if (append) (state.value.posts + batch).distinctBy { it.key } else batch, loading = false, more = batch.size == 50, error = null)
                 offset += batch.size
                 if (!append) repo.storePosts(cache, batch.map { it.compact() })
+                repo.backfillDownloadArtwork(batch)
             } catch (e: Exception) { if (e is CancellationException) throw e; state.value = state.value.copy(loading = false, error = e.message ?: "加载失败") }
             finally { loading = false }
         }

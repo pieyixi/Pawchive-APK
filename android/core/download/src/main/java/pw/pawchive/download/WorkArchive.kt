@@ -1,16 +1,19 @@
 package pw.pawchive.download
 
 import android.content.Context
+import android.content.ContentResolver
 import android.net.Uri
 import com.github.junrar.Archive
 import com.github.junrar.ArchiveOptions
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
 import pw.pawchive.data.DownloadRow
+import pw.pawchive.data.Metadata
 import pw.pawchive.data.PawRepository
+import pw.pawchive.data.wireJson
 import java.io.File
-import java.io.FilterOutputStream
 import java.io.OutputStream
 import java.util.UUID
 import java.util.zip.CRC32
@@ -18,6 +21,22 @@ import java.util.zip.CheckedOutputStream
 import java.util.zip.ZipFile
 
 internal val extractionMutex = Mutex()
+private const val MaxArchiveEntries = 30_000
+private const val MaxArchiveBytes = 32L * 1024 * 1024 * 1024
+
+data class ArchiveExtractionResult(val written: Int, val restoring: Boolean)
+
+@Serializable
+private data class ArchiveOutput(val entryName: String, val name: String, val id: String, val destination: String)
+
+internal data class ArchiveMember(
+    val name: String, val size: Long, val crc: Long?, val solid: Boolean,
+    val decode: (OutputStream) -> Unit,
+)
+
+private data class PlannedOutput(
+    val directory: String, val fileName: String, val previous: ArchiveOutput?, val exists: Boolean,
+)
 
 internal fun archiveSegments(name: String): List<String> {
     val normalized = name.replace('\\', '/').trimEnd('/')
@@ -30,25 +49,44 @@ internal fun archiveSegments(name: String): List<String> {
 
 internal suspend fun extractWorkArchive(
     context: Context, repo: PawRepository, row: DownloadRow, deleteOriginal: Boolean, storage: PublicWorkFiles,
-): Boolean =
+): ArchiveExtractionResult =
     withContext(Dispatchers.IO) {
         extractionMutex.withLock {
             val dao = repo.dao
-            val work = row.postKey?.let { dao.downloadWork(it) } ?: error("此压缩包没有关联作品")
-            val marker = "archive-extracted:${row.id}"
-            if (dao.metadata(marker) != null) return@withLock false
-            require(row.status == "complete") { "压缩包还未下载完成" }
-            val source = Uri.parse(row.destination)
+            val archiveRow = dao.download(row.id) ?: error("原压缩包已不存在")
+            val work = archiveRow.postKey?.let { dao.downloadWork(it) } ?: error("此压缩包没有关联作品")
+            val marker = "archive-extracted:${archiveRow.id}"
+            val saved = dao.metadata(marker)
+            val previous = saved?.takeUnless { it == "1" }?.let { wireJson.decodeFromString<List<ArchiveOutput>>(it) }
+            val operation = currentCoroutineContext()
+            val available = previous?.map { output ->
+                operation.ensureActive()
+                val directory = archiveSegments(output.entryName).dropLast(1).joinToString("/")
+                storage.hasFileAt(Uri.parse(output.destination), work.fileDirectory(directory), output.name)
+            }.orEmpty()
+            if (available.isNotEmpty() && available.all { it }) return@withLock ArchiveExtractionResult(0, true)
+            require(archiveRow.status == "complete") { "原压缩包已不存在或还未下载完成" }
+            val source = Uri.parse(archiveRow.destination)
+            val resolver = context.contentResolver
+            val legacy = if (saved == "1") {
+                val otherArchives = dao.archiveIdsForWork(work.key).filterNot { it == archiveRow.id }
+                val otherOutputs = otherArchives.map { "archive-extracted:$it" }.chunked(500)
+                    .flatMap { dao.metadataRows(it) }.filterNot { it.value == "1" }
+                    .flatMap { wireJson.decodeFromString<List<ArchiveOutput>>(it.value) }.mapTo(HashSet()) { it.id }
+                dao.extractedFilesForWork(work.key).filterNot { it.id == archiveRow.id || it.id in otherOutputs }
+                    .groupBy { it.directory to archiveNameWithoutCounter(it.name) }
+            } else emptyMap()
             val staging = File(context.cacheDir, "extract-${UUID.randomUUID()}")
             check(staging.mkdir()) { "无法创建解压临时目录" }
             val outputs = ArrayList<DownloadRow>()
+            val manifest = ArrayList<ArchiveOutput>()
             val locations = LinkedHashMap<Uri, String>()
-            val operation = currentCoroutineContext()
             var bytes = 0L
+            var checkedLegacyBytes = 0L
             var committed = false
             try {
-                val archiveFile = File(staging, row.name.substringAfterLast('.').lowercase())
-                context.contentResolver.openInputStream(source)?.use { input ->
+                val archiveFile = File(staging, archiveRow.name.substringAfterLast('.').lowercase())
+                resolver.openInputStream(source)?.use { input ->
                     archiveFile.outputStream().use { out ->
                         val buffer = ByteArray(64 * 1024)
                         while (true) {
@@ -60,70 +98,155 @@ internal suspend fun extractWorkArchive(
                     }
                 } ?: error("无法读取压缩包")
 
-                fun write(raw: String, extract: (OutputStream) -> Unit) {
+                fun account(count: Int) {
                     operation.ensureActive()
-                    check(outputs.size < 30_000) { "压缩包内文件太多" }
-                    val segments = archiveSegments(raw)
-                    val relative = segments.dropLast(1).joinToString("/")
-                    val path = work.fileDirectory(relative)
-                    val (uri, name) = storage.create(path, segments.last())
-                    locations[uri] = path
-                    val initial = bytes
-                    context.contentResolver.openOutputStream(uri, "w")?.use { target ->
-                        extract(object : FilterOutputStream(target) {
-                            override fun write(value: Int) {
-                                account(1)
-                                out.write(value)
-                            }
-                            override fun write(buffer: ByteArray, offset: Int, count: Int) {
-                                account(count)
-                                out.write(buffer, offset, count)
-                            }
-                            fun account(count: Int) {
-                                operation.ensureActive()
-                                bytes += count
-                                check(bytes <= 32L * 1024 * 1024 * 1024) { "解压内容超过大小上限" }
-                            }
-                        })
-                    } ?: error("无法写入解压文件")
-                    outputs += DownloadRow(UUID.randomUUID().toString(), name, "", uri.toString(), "complete",
-                        bytes - initial, bytes - initial, postKey = work.key, directory = relative)
+                    bytes += count
+                    check(bytes <= MaxArchiveBytes) { "解压内容超过大小上限" }
                 }
-
-                when (archiveFile.name) {
-                    "zip" -> ZipFile(archiveFile).use { zip ->
-                        zip.entries().asSequence().filterNot { it.isDirectory }.forEach { entry ->
-                            write(entry.name) { output ->
-                                val checked = CheckedOutputStream(output, CRC32())
-                                val count = zip.getInputStream(entry).use { it.copyTo(checked) }
-                                check(count == entry.size && checked.checksum.value == entry.crc) { "ZIP 文件校验失败" }
+                readArchiveMembers(archiveFile) { members ->
+                    check(members.isNotEmpty()) { "压缩包没有可解压的文件" }
+                    check(previous == null || previous.map { it.entryName } == members.map { it.name }) {
+                        "原压缩包的内容已变更，无法按原位置恢复"
+                    }
+                    val claimed = HashSet<String>()
+                    val plan = members.mapIndexed { index, member ->
+                        operation.ensureActive()
+                        val segments = archiveSegments(member.name)
+                        val directory = segments.dropLast(1).joinToString("/")
+                        val name = segments.last()
+                        val old = previous?.get(index)
+                        if (old != null) {
+                            PlannedOutput(directory, old.name, old, available[index])
+                        } else {
+                            // Old releases saved only a flag. Use matching bytes to avoid adopting a different work's file.
+                            val candidates = legacy[directory to archiveNameWithoutCounter(name)].orEmpty()
+                            val match = candidates.sortedBy { it.name != name }.firstOrNull { file ->
+                                file.id !in claimed && file.bytes == member.size && member.crc != null &&
+                                    storage.hasFileAt(Uri.parse(file.destination), work.fileDirectory(directory), file.name) &&
+                                    matchesLegacyOutput(resolver, file, member.crc) { count ->
+                                        operation.ensureActive()
+                                        checkedLegacyBytes += count
+                                        check(checkedLegacyBytes <= MaxArchiveBytes) { "已有文件校验超过大小上限" }
+                                    }
                             }
+                            val missingRecord = if (match == null) candidates.filter { file ->
+                                file.id !in claimed && file.name == name && file.bytes == member.size &&
+                                    !storage.isReadable(Uri.parse(file.destination))
+                            }.singleOrNull() else null
+                            val identified = match ?: missingRecord
+                            if (identified != null) claimed.add(identified.id)
+                            val found = identified?.let { ArchiveOutput(member.name, it.name, it.id, it.destination) }
+                            PlannedOutput(directory, name, found, match != null)
                         }
                     }
-                    "rar" -> Archive(archiveFile, ArchiveOptions.builder().maxDictionarySize(64L * 1024 * 1024).build()).use { archive ->
-                        check(!archive.isEncrypted) { "此压缩包需要密码" }
-                        while (true) {
-                            val header = archive.nextFileHeader() ?: break
-                            check(!header.isEncrypted && !header.isSplitBefore && !header.isSplitAfter) { "暂不支持加密或分卷压缩包" }
-                            if (!header.isDirectory) write(header.fileName) { archive.extractFile(header, it) }
+                    val decode = archiveReadPlan(plan.map { !it.exists }, members.map { it.solid })
+                    for ((index, member) in members.withIndex()) {
+                        operation.ensureActive()
+                        val item = plan[index]
+                        if (item.exists) {
+                            if (decode[index]) member.decode(countingOutput(null, ::account))
+                            manifest += requireNotNull(item.previous)
+                        } else {
+                            val path = work.fileDirectory(item.directory)
+                            val (uri, name) = storage.create(path, item.fileName)
+                            locations[uri] = path
+                            check(item.previous == null || name == item.fileName) { "原位置已有同名文件，无法恢复 ${item.fileName}" }
+                            val startBytes = bytes
+                            resolver.openOutputStream(uri, "w")?.use { member.decode(countingOutput(it, ::account)) }
+                                ?: error("无法写入解压文件")
+                            val size = bytes - startBytes
+                            val id = item.previous?.id ?: UUID.randomUUID().toString()
+                            outputs += DownloadRow(id, name, "", uri.toString(), "complete",
+                                size, size, postKey = work.key, directory = item.directory)
+                            manifest += ArchiveOutput(member.name, name, id, uri.toString())
                         }
                     }
-                    else -> error("暂只支持 ZIP 和 RAR")
                 }
-                check(outputs.isNotEmpty()) { "压缩包没有可解压的文件" }
                 operation.ensureActive()
                 withContext(NonCancellable) {
                     locations.keys.forEach(storage::publish)
-                    dao.finishExtraction(outputs, marker)
+                    dao.finishExtraction(outputs, Metadata(marker, wireJson.encodeToString(manifest)))
                     committed = true
-                    if (deleteOriginal && runCatching { storage.delete(source, work.fileDirectory(row.directory)) }.getOrDefault(false)) {
-                        dao.markArchiveExtracted(row.id)
+                    if (outputs.isNotEmpty() && deleteOriginal &&
+                        runCatching { storage.delete(source, work.fileDirectory(archiveRow.directory)) }.getOrDefault(false)) {
+                        dao.markArchiveExtracted(archiveRow.id)
                     }
                 }
-                true
+                ArchiveExtractionResult(outputs.size, saved != null)
             } finally {
                 if (!committed) locations.forEach { (uri, path) -> runCatching { storage.delete(uri, path) } }
                 staging.deleteRecursively()
             }
         }
     }
+
+internal fun archiveReadPlan(missing: List<Boolean>, solid: List<Boolean>): BooleanArray {
+    val reads = BooleanArray(missing.size)
+    var neededByNext = false
+    for (index in missing.indices.reversed()) {
+        reads[index] = missing[index] || neededByNext
+        neededByNext = reads[index] && solid[index]
+    }
+    return reads
+}
+
+private fun countingOutput(target: OutputStream?, account: (Int) -> Unit) = object : OutputStream() {
+    override fun write(value: Int) {
+        account(1)
+        target?.write(value)
+    }
+    override fun write(buffer: ByteArray, offset: Int, count: Int) {
+        account(count)
+        target?.write(buffer, offset, count)
+    }
+}
+
+private val archiveCopyCounter = Regex(""" \(\d+\)$""")
+private fun archiveNameWithoutCounter(name: String): String {
+    val dot = name.lastIndexOf('.').takeIf { it > 0 } ?: name.length
+    return name.substring(0, dot).replace(archiveCopyCounter, "") + name.substring(dot)
+}
+
+private fun matchesLegacyOutput(resolver: ContentResolver, file: DownloadRow, crc: Long, account: (Int) -> Unit): Boolean {
+    val actual = CRC32()
+    var length = 0L
+    resolver.openInputStream(Uri.parse(file.destination))?.use { input ->
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            account(count)
+            length += count
+            if (length > file.bytes) return false
+            actual.update(buffer, 0, count)
+        }
+    } ?: return false
+    return length == file.bytes && actual.value == crc
+}
+
+internal fun readArchiveMembers(file: File, read: (List<ArchiveMember>) -> Unit) {
+    when (file.name) {
+        "zip" -> ZipFile(file).use { zip ->
+            val members = zip.entries().asSequence().filterNot { it.isDirectory }.take(MaxArchiveEntries + 1).map { entry ->
+                ArchiveMember(entry.name, entry.size, entry.crc, false) { output ->
+                    val checked = CheckedOutputStream(output, CRC32())
+                    val count = zip.getInputStream(entry).use { it.copyTo(checked) }
+                    check(count == entry.size && checked.checksum.value == entry.crc) { "ZIP 文件校验失败" }
+                }
+            }.toList()
+            check(members.size <= MaxArchiveEntries) { "压缩包内文件太多" }
+            read(members)
+        }
+        "rar" -> Archive(file, ArchiveOptions.builder().maxDictionarySize(64L * 1024 * 1024).build()).use { archive ->
+            check(!archive.isEncrypted) { "此压缩包需要密码" }
+            val members = archive.fileHeaders.asSequence().filterNot { it.isDirectory }.take(MaxArchiveEntries + 1).map { header ->
+                check(!header.isEncrypted && !header.isSplitBefore && !header.isSplitAfter) { "暂不支持加密或分卷压缩包" }
+                val crc = (header.fileCRC.toLong() and 0xffffffffL).takeIf { it != 0L || header.fullUnpackSize == 0L }
+                ArchiveMember(header.fileName, header.fullUnpackSize, crc, header.isSolid) { output -> archive.extractFile(header, output) }
+            }.toList()
+            check(members.size <= MaxArchiveEntries) { "压缩包内文件太多" }
+            read(members)
+        }
+        else -> error("暂只支持 ZIP 和 RAR")
+    }
+}

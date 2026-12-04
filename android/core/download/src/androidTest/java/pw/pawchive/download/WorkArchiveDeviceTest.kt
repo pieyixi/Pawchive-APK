@@ -14,6 +14,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import pw.pawchive.data.DownloadRow
 import pw.pawchive.data.DownloadWork
+import pw.pawchive.data.Metadata
 import pw.pawchive.data.PawDatabase
 import pw.pawchive.data.PawRepository
 import java.io.File
@@ -34,6 +35,45 @@ class WorkArchiveDeviceTest {
         assertFalse(File(requireNotNull(source.path)).parentFile!!.exists())
     }
 
+    @Test fun restoresOnlyTheMissingZipMember() = restoreDeletedMember(legacy = false)
+    @Test fun migratesTheLegacyMarkerAndRestoresOnlyTheMissingMember() = restoreDeletedMember(legacy = true)
+
+    @Test fun restoresAMemberDeletedOutsideTheAppWithoutADuplicateRecord() = restoreExternallyDeletedMember(legacy = false)
+    @Test fun restoresALegacyMemberDeletedOutsideTheAppWithoutADuplicateRecord() = restoreExternallyDeletedMember(legacy = true)
+
+    private fun restoreExternallyDeletedMember(legacy: Boolean) =
+        withArchive("fixture.zip", { context, uri -> writeZip(context, uri, "pages/1.jpg") }) { _, repo, coordinator, _, row ->
+            assertEquals(2, coordinator.extractArchive(row, false).written)
+            val missing = repo.dao.downloads().first().single { it.directory == "pages" }
+            if (legacy) repo.dao.metadata(Metadata("archive-extracted:${row.id}", "1"))
+            assertTrue(File(requireNotNull(Uri.parse(missing.destination).path)).delete())
+
+            assertEquals(ArchiveExtractionResult(1, true), coordinator.extractArchive(row, false))
+            val files = repo.dao.downloads().first().filterNot { it.id == row.id }
+            assertEquals(2, files.size)
+            assertEquals(missing.destination, files.single { it.id == missing.id }.destination)
+            assertEquals(0, coordinator.extractArchive(row, false).written)
+        }
+
+    private fun restoreDeletedMember(legacy: Boolean) =
+        withArchive("fixture.zip", { context, uri -> writeZip(context, uri, "pages/1.jpg") }) { context, repo, coordinator, _, row ->
+            assertEquals(2, coordinator.extractArchive(row, false).written)
+            val extracted = repo.dao.downloads().first().filterNot { it.id == row.id }
+            val missing = extracted.single { it.directory == "pages" }
+            val retained = extracted.single { it.directory == "docs/notes" }
+            if (legacy) repo.dao.metadata(Metadata("archive-extracted:${row.id}", "1"))
+            assertEquals(0, coordinator.deleteFiles(setOf(missing.id)))
+
+            assertEquals(ArchiveExtractionResult(1, true), coordinator.extractArchive(row, false))
+            val restored = repo.dao.downloads().first().filterNot { it.id == row.id }
+            assertEquals(2, restored.size)
+            assertEquals(retained, restored.single { it.directory == retained.directory })
+            val recovered = restored.single { it.directory == missing.directory }
+            assertEquals(missing.name, recovered.name)
+            assertEquals("fixture", context.contentResolver.openInputStream(Uri.parse(recovered.destination))?.bufferedReader()?.use { it.readText() })
+            assertEquals(0, coordinator.extractArchive(row, false).written)
+        }
+
     @Test fun rar5UsesTheSameWorkDirectory() {
         val fixture = InstrumentationRegistry.getArguments().getString("rar5")
         assumeNotNull(fixture)
@@ -42,7 +82,7 @@ class WorkArchiveDeviceTest {
                 it.write(Base64.decode(fixture, Base64.DEFAULT))
             }
         }) { context, repo, coordinator, source, row ->
-            assertTrue(coordinator.extractArchive(row, false))
+            assertTrue(coordinator.extractArchive(row, false).written > 0)
             assertEquals("complete", repo.dao.download(row.id)?.status)
             val files = repo.dao.downloads().first().filter { it.id != row.id }
             assertTrue(files.isNotEmpty())
@@ -61,12 +101,12 @@ class WorkArchiveDeviceTest {
             assertTrue(context.contentResolver.openInputStream(source)?.use { it.read() >= 0 } == true)
             assertFalse(File(File(requireNotNull(source.path)).parentFile, "docs").exists())
         } else {
-            assertTrue(coordinator.extractArchive(row, true))
+            assertEquals(2, coordinator.extractArchive(row, true).written)
             val files = repo.dao.downloads().first().filter { it.status == "complete" }
             assertEquals(setOf("pages", "docs/notes"), files.map { it.directory }.toSet())
             assertEquals("extracted", repo.dao.download(row.id)?.status)
             assertNull(runCatching { context.contentResolver.openInputStream(source)?.use { it.read() } }.getOrNull())
-            assertFalse(coordinator.extractArchive(row, true))
+            assertEquals(0, coordinator.extractArchive(row, true).written)
             for (file in files) {
                 assertEquals("fixture", context.contentResolver.openInputStream(Uri.parse(file.destination))?.bufferedReader()?.use { it.readText() })
             }

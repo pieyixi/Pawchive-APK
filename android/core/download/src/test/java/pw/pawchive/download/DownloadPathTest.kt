@@ -5,7 +5,12 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import pw.pawchive.data.Post
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.OutputStream
+import java.util.Base64
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class DownloadPathTest {
     @get:Rule val temporary = TemporaryFolder()
@@ -82,5 +87,58 @@ class DownloadPathTest {
         pruneEmptyWorkDirectories(root, "work")
 
         assertEquals("keep", keep.readText())
+    }
+
+    @Test fun independentArchiveEntriesReadOnlyTheMissingFile() {
+        assertArrayEquals(
+            booleanArrayOf(false, true, false),
+            archiveReadPlan(listOf(false, true, false), listOf(false, false, false)),
+        )
+    }
+
+    @Test fun solidArchiveReadsTheMissingFilesDependenciesWithinTheirBlock() {
+        assertArrayEquals(
+            booleanArrayOf(false, false, true, true, true, false),
+            archiveReadPlan(listOf(false, false, false, false, true, false), listOf(false, true, false, true, true, true)),
+        )
+    }
+
+    @Test fun restoresTheRequestedZipMemberWithItsNestedPathAndContents() {
+        val zip = temporary.newFile("zip")
+        ZipOutputStream(zip.outputStream()).use { output ->
+            for (name in listOf("pages/1.jpg", "pages/2.jpg")) {
+                output.putNextEntry(ZipEntry(name))
+                output.write(name.toByteArray())
+                output.closeEntry()
+            }
+        }
+
+        readArchiveMembers(zip) { members ->
+            val reads = archiveReadPlan(members.map { it.name == "pages/2.jpg" }, members.map { it.solid })
+            val restored = members.filterIndexed { index, _ -> reads[index] }.single()
+            val data = ByteArrayOutputStream()
+            restored.decode(data)
+            assertEquals(listOf("pages", "2.jpg"), archiveSegments(restored.name))
+            assertEquals("pages/2.jpg", data.toString(Charsets.UTF_8.name()))
+        }
+    }
+
+    @Test fun restoresOneFileFromASolidRar() {
+        // RAR5 solid archive of three small, generated text files.
+        val bytes = Base64.getDecoder().decode(
+            "UmFyIRoHAQAJ78hvCwEFBwQGAQGAgIAACOWddCUCAwu3AATgGCASEX0vgBsACWZpcnN0LnR4dAoDAhyHpGObg90BxKo0JUQy+FBD7tFNSNCpGIzioSR+b/BaBlITnpoeMqj2ZV0p7CxaGKduthUgjUuLkx/posHHoM74TjYmAgMLigAEwBkgLec/csAbAApzZWNvbmQudHh0CgMCTNWkY5uD3QFHGgdkQQxekHTizTACsCUCAwuKAATgGCAaEtIMwBsACXRoaXJkLnR4dAoDAkzVpGObg90BRBkHZXvEbc3EQB13VlEDBQQA"
+        )
+        val rar = temporary.newFile("rar").apply { writeBytes(bytes) }
+        readArchiveMembers(rar) { members ->
+            assertEquals(listOf("first.txt", "second.txt", "third.txt"), members.map { it.name })
+            val missing = members.map { it.name == "second.txt" }
+            val reads = archiveReadPlan(missing, members.map { it.solid })
+            assertArrayEquals(booleanArrayOf(true, true, false), reads)
+            val restored = ByteArrayOutputStream()
+            members.forEachIndexed { index, member ->
+                if (reads[index]) member.decode(if (missing[index]) restored else OutputStream.nullOutputStream())
+            }
+            assertEquals("Pawchive synthetic fixture second\n".repeat(96), restored.toString(Charsets.UTF_8.name()))
+        }
     }
 }

@@ -44,7 +44,7 @@ import pw.pawchive.download.DownloadCoordinator
 class DownloadFileProvider : FileProvider()
 
 @Composable
-internal fun rememberWorkDownload(coordinator: DownloadCoordinator, message: (String) -> Unit): (Post, List<RemoteFile>, Boolean) -> Unit {
+internal fun rememberWorkDownload(coordinator: DownloadCoordinator, message: (String) -> Unit): (Post, List<RemoteFile>, Boolean, RemoteFile?) -> Unit {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val report by rememberUpdatedState(message)
@@ -55,11 +55,11 @@ internal fun rememberWorkDownload(coordinator: DownloadCoordinator, message: (St
         if (granted) start?.invoke() else report("请允许写入下载文件夹")
     }
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
-    return { post, files, original ->
+    return { post, files, original, coverHint ->
         val start: () -> Unit = {
             scope.launch {
                 try {
-                    val count = coordinator.enqueueWork(post, files, original)
+                    val count = coordinator.enqueueWork(post, files, original, coverHint)
                     report(if (count == 0) "所选文件已下载或正在下载" else "已加入 $count 个下载任务")
                     if (count > 0 && Build.VERSION.SDK_INT >= 33 &&
                         context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -210,7 +210,8 @@ fun TransferScreen(
             items(listed, key = { it.key }) { work ->
                 val rows = grouped[work.key].orEmpty()
                 val cover by produceState<java.io.File?>(null, work, rows.any { it.status == "complete" }) {
-                    value = withContext(Dispatchers.IO) { coordinator.coverFor(work).takeIf { it.isFile } }
+                    value = withContext(Dispatchers.IO) { coordinator.coverFor(work) }
+                    coordinator.recoverCover(work)?.let { value = it }
                 }
                 SideWorkCard(Post(id = work.key, user = work.author, service = "", title = work.title), work.author,
                     onClick = { if (state.checked == null) openWork(work.key) else state.toggle(work.key) },
@@ -314,8 +315,12 @@ internal fun DownloadedWorkScreen(
                                     extracting = row.id
                                     app.action {
                                         try {
-                                            val changed = coordinator.extractArchive(row, deleteArchive)
-                                            app.messages.emit(if (changed) "已解压到作品目录" else "这个压缩包已解压")
+                                            val result = coordinator.extractArchive(row, deleteArchive)
+                                            app.messages.emit(when {
+                                                result.written == 0 -> "这个压缩包已解压"
+                                                result.restoring -> "已补回 ${result.written} 个文件"
+                                                else -> "已解压到作品目录"
+                                            })
                                         } finally { extracting = null }
                                     }
                                 }

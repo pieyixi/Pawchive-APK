@@ -106,7 +106,13 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
         val keys = candidates.filterNotNull()
         val cached = if (keys.isEmpty()) emptyMap() else dao.metadataRows(keys).associate { it.key to it.value }
         val decisions = posts.mapIndexed { index, post ->
-            candidates[index]?.let { key -> async(Dispatchers.Default) { novelDecision(post, key, cached[key]) } }
+            candidates[index]?.let { key ->
+                async(Dispatchers.Default) {
+                    decideNovelVisibility(post, key, cached[key]) {
+                        novelGate.withPermit { api.post(post.service, post.user, post.id) }
+                    }
+                }
+            }
         }
         val ready = mutableListOf<Post>()
         val updates = mutableListOf<Metadata>()
@@ -134,22 +140,6 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
         keptCount
     }
 
-    private suspend fun novelDecision(post: Post, key: String, cachedValue: String?): Pair<Boolean, Metadata?> {
-        val revision = post.edited?.toString().orEmpty() + ":" + post.published?.toString().orEmpty()
-        val cached = cachedValue?.let { runCatching { wireJson.decodeFromString<NovelVerdict>(it) }.getOrNull() }
-        if (cached != null && cached.revision == revision && System.currentTimeMillis() - cached.checkedAt in 0..604_800_000L) {
-            return !cached.suspect to null
-        }
-        val full = if (post.content.isNotBlank()) post else try {
-            withTimeoutOrNull(7_000) { novelGate.withPermit { api.post(post.service, post.user, post.id) } }
-        } catch (_: IOException) {
-            null
-        } catch (_: retrofit2.HttpException) {
-            null
-        } ?: return false to null
-        val verdict = NovelVerdict(full.isSuspectedNovel(), System.currentTimeMillis(), revision)
-        return !verdict.suspect to Metadata(key, wireJson.encodeToString(verdict))
-    }
     val readerSettings: Flow<ReaderSettings> = context.preferences.data.map {
         it[stringPreferencesKey("reader_options")]?.let { raw -> runCatching { wireJson.decodeFromString<ReaderSettings>(raw) }.getOrNull() } ?: ReaderSettings()
     }.flowOn(Dispatchers.Default)
@@ -251,6 +241,41 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
     }
     fun feed(): Flow<List<Post>> = account.flatMapLatest { dao.watchPosts("${it.owner}:feed").map { rows -> rows.map { wireJson.decodeFromString<Post>(it.payload) }.sortedByDescending { it.feedTimestamp } } }.flowOn(Dispatchers.Default)
     suspend fun cachedPosts(scope: String): List<Post> = withContext(Dispatchers.Default) { dao.posts(scope).map { wireJson.decodeFromString<Post>(it.payload) } }
+    suspend fun cachedDownloadArtwork(key: String): RemoteFile? {
+        val parts = key.split(':', limit = 3)
+        if (parts.size != 3) return null
+        val scopes = listOf("post:$key", "public:author:${parts[0]}:${parts[1]}", "public:home:popular")
+        return dao.cachedPostPayloads(key, scopes).asSequence().mapNotNull { payload ->
+            runCatching { wireJson.decodeFromString<Post>(payload).cover }.getOrNull()
+        }.firstOrNull()
+    }
+
+    suspend fun downloadedArtwork(key: String): RemoteFile? = dao.metadata(downloadArtworkKey(key))?.let {
+        runCatching { wireJson.decodeFromString<RemoteFile>(it) }.getOrNull()
+    }
+
+    suspend fun rememberDownloadArtwork(work: DownloadWork, artwork: RemoteFile) = db.withTransaction {
+        if (work.cover != artwork.thumbnail) dao.downloadWork(work.copy(cover = artwork.thumbnail))
+        dao.metadata(Metadata(downloadArtworkKey(work.key), wireJson.encodeToString(artwork)))
+    }
+
+    suspend fun backfillDownloadArtwork(posts: List<Post>) = withContext(Dispatchers.IO) {
+        val artworkByWork = posts.mapNotNull { post -> post.cover?.let { post.key to it } }.toMap()
+        if (artworkByWork.isEmpty()) return@withContext
+        db.withTransaction {
+            val existing = dao.downloadWorksByKey(artworkByWork.keys.toList())
+            if (existing.isEmpty()) return@withTransaction
+            val recorded = dao.metadataRows(existing.map { downloadArtworkKey(it.key) }).mapTo(HashSet()) { it.key }
+            for (work in existing) {
+                if (downloadArtworkKey(work.key) in recorded) continue
+                val artwork = artworkByWork.getValue(work.key)
+                if (work.cover != artwork.thumbnail) dao.downloadWork(work.copy(cover = artwork.thumbnail))
+                dao.metadata(Metadata(downloadArtworkKey(work.key), wireJson.encodeToString(artwork)))
+            }
+        }
+    }
+
+    private fun downloadArtworkKey(key: String): String = "download.artwork:$key"
 
     private suspend fun replaceAuthors(owner: String, authors: List<Creator>) = db.withTransaction {
         val previous = dao.collection(owner, "author").associate { it.key to it.payload }

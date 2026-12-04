@@ -1,7 +1,10 @@
 package pw.pawchive.data
 
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.Jsoup
 import kotlinx.serialization.Serializable
+import retrofit2.HttpException
+import java.io.IOException
 
 val Post.novelCandidate: Boolean get() = images.size == 1 && videos.isEmpty() && files.none { it.extension in setOf("mp3", "wav", "ogg", "m4a") }
 
@@ -23,3 +26,22 @@ fun Post.isSuspectedNovel(): Boolean {
 
 @Serializable
 data class NovelVerdict(val suspect: Boolean, val checkedAt: Long, val revision: String)
+
+internal suspend fun decideNovelVisibility(
+    post: Post, key: String, cachedValue: String?, fetchDetail: suspend () -> Post,
+): Pair<Boolean, Metadata?> {
+    val revision = post.edited?.toString().orEmpty() + ":" + post.published?.toString().orEmpty()
+    val cached = cachedValue?.let { runCatching { wireJson.decodeFromString<NovelVerdict>(it) }.getOrNull() }
+    if (cached != null && cached.revision == revision && System.currentTimeMillis() - cached.checkedAt in 0..604_800_000L) {
+        return !cached.suspect to null
+    }
+    val full = if (post.content.isNotBlank()) post else try {
+        withTimeoutOrNull(7_000) { fetchDetail() }
+    } catch (_: IOException) {
+        null
+    } catch (_: HttpException) {
+        null
+    } ?: return true to null // No verdict yet. Keep the result and allow a later retry.
+    val verdict = NovelVerdict(full.isSuspectedNovel(), System.currentTimeMillis(), revision)
+    return !verdict.suspect to Metadata(key, wireJson.encodeToString(verdict))
+}

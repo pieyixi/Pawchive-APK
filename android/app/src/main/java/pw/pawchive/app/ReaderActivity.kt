@@ -90,7 +90,7 @@ class ReaderActivity : ComponentActivity() {
                                     repository.dao.metadata(Metadata("reader:$service:$user:$postId", page.toString()))
                                 }
                             },
-                            onBack = { finish() }, onDownload = { files, original -> download(ready, files, original) },
+                            onBack = { finish() }, onDownload = { files, original -> download(ready, files, original, null) },
                             timerDialog = { initial, onConfirm, onDismiss ->
                                 ReaderTimerDialog("自动翻页间隔（秒）", 1..60, initial, onConfirm, onDismiss)
                             }, localPages = localPages)

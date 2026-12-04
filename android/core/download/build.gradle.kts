@@ -1,4 +1,4 @@
-plugins { alias(libs.plugins.android.library) }
+plugins { alias(libs.plugins.android.library); alias(libs.plugins.serialization) }
 android {
     namespace = "pw.pawchive.download"
     compileSdk = 37
@@ -11,6 +11,7 @@ android {
 dependencies {
     implementation("com.github.junrar:junrar:8.1.2")
     implementation(project(":core:data"))
+    implementation(project(":core:media"))
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.work:work-runtime-ktx:2.10.1")
     testImplementation("junit:junit:4.13.2")
