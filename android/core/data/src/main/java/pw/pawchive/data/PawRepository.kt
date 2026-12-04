@@ -37,6 +37,7 @@ data class FeedStatus(val running: Boolean = false, val error: String? = null, v
 @OptIn(ExperimentalCoroutinesApi::class)
 class PawRepository(private val context: Context, private val scope: CoroutineScope,
     publicClient: OkHttpClient? = null, database: PawDatabase? = null, sessionClient: OkHttpClient? = null) {
+    val localProfiles = LocalProfileStore(context.applicationContext)
     val db = database ?: Room.databaseBuilder(context, PawDatabase::class.java, "pawchive.db")
         .addMigrations(object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -65,6 +66,13 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
     val dao = db.dao()
     val publicClient by lazy { publicClient ?: siteClient() }
     val api by lazy { pawApi(this.publicClient) }
+    private val ascendingSearchRequests = AscendingSearchRequests()
+    private val ascendingSearchApi by lazy {
+        object : PawApi by api {
+            override suspend fun posts(query: String, offset: Int, hide: String?, only: String?): List<Post> =
+                ascendingSearchRequests.run { api.posts(query, offset, hide, only) }
+        }
+    }
     private val vault = SessionVault(context)
     private class AccountNetwork(createClient: () -> OkHttpClient) {
         val client by lazy(createClient)
@@ -93,6 +101,11 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
     }.distinctUntilChanged()
     suspend fun setHomeWorkLayout(value: HomeWorkLayout) {
         context.preferences.edit { it[homeWorkLayoutKey] = value.preference }
+    }
+    private val authorSideCoverKey = booleanPreferencesKey("author_side_cover")
+    val authorSideCover = context.preferences.data.map { it[authorSideCoverKey] ?: false }.distinctUntilChanged()
+    suspend fun setAuthorSideCover(value: Boolean) {
+        context.preferences.edit { it[authorSideCoverKey] = value }
     }
     private val compactFeedKey = booleanPreferencesKey("compact_feed")
     private val deleteArchiveKey = booleanPreferencesKey("delete_archive_after_extract")
@@ -219,7 +232,16 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
     private val historyLimit = 500
     fun collected(kind: String): Flow<List<Post>> = account.flatMapLatest { state ->
         val rows = if (kind == "history") dao.watchHistory(state.owner, historyLimit) else dao.watchCollection(state.owner, kind)
-        rows.map { collection -> collection.map { wireJson.decodeFromString<Post>(it.payload) } }
+        var parsed = emptyMap<String, Pair<String, Post>>()
+        rows.map { collection ->
+            val next = HashMap<String, Pair<String, Post>>(collection.size)
+            collection.map { row ->
+                val entry = parsed[row.key]?.takeIf { it.first == row.payload }
+                    ?: (row.payload to wireJson.decodeFromString<Post>(row.payload))
+                next[row.key] = entry
+                entry.second
+            }.also { parsed = next }
+        }
     }.flowOn(Dispatchers.Default)
     fun favoriteLibrary(): Flow<FavoriteLibrary> = account.map { it.owner }.distinctUntilChanged().flatMapLatest { owner ->
         combine(dao.watchFavoriteFolders(owner), dao.watchFavoriteRows(owner)) { folders, works ->
@@ -539,31 +561,38 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
         val cursor = dao.metadata("search.page:$cache")?.let { runCatching { wireJson.decodeFromString<SearchPageCursor>(it) }.getOrNull() } ?: return@withContext null
         val rows = cachedPosts(cache)
         if (rows.size != cursor.rawCount) return@withContext null
-        CachedWorkPage(WorkSearchPage(rows, cursor.nextOffset, cursor.more), cursor.checkedAt)
+        CachedWorkPage(WorkSearchPage(rows, cursor.nextOffset, cursor.more, cursor.ascending), cursor.checkedAt)
     }
     suspend fun storeWorkPage(cache: String, page: WorkSearchPage) = withContext(Dispatchers.IO) { db.withTransaction {
         val unique = page.rawPosts.distinctBy { it.key }.map { it.compact() }
         storePosts(cache, unique)
         // Search relevance/order belongs to the server, not publication timestamps.
         dao.posts(unique.mapIndexed { index, post -> PostRow(cache, post.key, -index.toLong(), wireJson.encodeToString(post)) })
-        dao.metadata(Metadata("search.page:$cache", wireJson.encodeToString(SearchPageCursor(page.nextOffset, page.more, System.currentTimeMillis(), unique.size))))
+        dao.metadata(Metadata("search.page:$cache", wireJson.encodeToString(
+            SearchPageCursor(page.nextOffset, page.more, System.currentTimeMillis(), unique.size, page.ascending)
+        )))
         dao.searchPageMetadata().sortedByDescending { row -> runCatching { wireJson.decodeFromString<SearchPageCursor>(row.value).checkedAt }.getOrDefault(0) }.drop(10).forEach { dao.removeMetadata(it.key) }
     } }
 
-    suspend fun searchWorkPage(query: String, offset: Int, mediaOnly: Boolean, filters: SearchFilters, firstPage: Boolean): WorkSearchPage = withContext(Dispatchers.IO) {
+    suspend fun searchWorkPage(
+        query: String, offset: Int, mediaOnly: Boolean, filters: SearchFilters, firstPage: Boolean,
+        ascending: AscendingWorkCursor? = null,
+    ): WorkSearchPage = withContext(Dispatchers.IO) {
         if (filters.workOrder != "asc") return@withContext loadWorkSearchPage(api, query, offset, mediaOnly, filters)
-        val start = if (!firstPage) offset else {
-            val url = SITE.toHttpUrl().newBuilder().addPathSegment("posts").addQueryParameter("q", filters.workQuery(query))
+        loadGlobalAscendingWorks(ascendingSearchApi, query, filters, offset, firstPage, mediaOnly, ascending) { terms ->
+            val url = SITE.toHttpUrl().newBuilder().addPathSegment("posts").addQueryParameter("q", terms)
             if (filters.ai == "hide") url.addQueryParameter("hide", "ai")
             if (filters.ai == "only") url.addQueryParameter("only", "ai")
-            val html = publicClient.newCall(Request.Builder().url(url.build()).build()).await().requireSuccess().use { it.body!!.string() }
+            val html = ascendingSearchRequests.run {
+                publicClient.newCall(Request.Builder().url(url.build()).build()).await().use { response ->
+                    if (response.code == 429) throw WorkSearchRateLimited(response.header("Retry-After"))
+                    response.requireSuccess().body!!.string()
+                }
+            }
             val text = Jsoup.parse(html).text()
-            val total = Regex("Showing\\s+[\\d,]+\\s*-\\s*[\\d,]+\\s+of\\s+([\\d,]+)", RegexOption.IGNORE_CASE).find(text)?.groupValues?.get(1)?.replace(",", "")?.toIntOrNull()
+            Regex("Showing\\s+[\\d,]+\\s*-\\s*[\\d,]+\\s+of\\s+([\\d,]+)", RegexOption.IGNORE_CASE).find(text)?.groupValues?.get(1)?.replace(",", "")?.toIntOrNull()
                 ?: if (Regex("No posts|No results", RegexOption.IGNORE_CASE).containsMatchIn(text)) 0 else throw IOException("网站暂未提供结果总数，无法全局升序，请重试")
-            if (total == 0) return@withContext WorkSearchPage(emptyList(), -50, false)
-            (total - 1) / 50 * 50
         }
-        loadAscendingWorkSearchPage(api, query, start, mediaOnly, filters)
     }
 
     suspend fun cachedPopularPage(offset: Int): CachedWorkPage = db.withTransaction {
@@ -593,6 +622,21 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
         }
         posts
     }
+    suspend fun authorWorkPage(service: String, user: String, query: String, offset: Int, oldest: Boolean, firstPage: Boolean): WorkSearchPage = withContext(Dispatchers.IO) {
+        val start = if (oldest && firstPage) {
+            val key = "author.end:$service:$user:$query"
+            val cached = dao.metadata(key)?.let { runCatching { wireJson.decodeFromString<AuthorPageEnd>(it) }.getOrNull() }
+            if (cached != null && System.currentTimeMillis() - cached.checkedAt in 0 until 300_000L) cached.offset
+            else {
+                val url = SITE.toHttpUrl().newBuilder().addPathSegment(service).addPathSegment("user").addPathSegment(user)
+                    .addQueryParameter("q", query).build()
+                val html = publicClient.newCall(Request.Builder().url(url).build()).await().requireSuccess().use { it.body!!.string() }
+                authorLastPage(html).also { dao.metadata(Metadata(key, wireJson.encodeToString(AuthorPageEnd(System.currentTimeMillis(), it)))) }
+            }
+        } else offset
+        loadAuthorWorkPage(api, service, user, query, start, oldest)
+    }
+
     suspend fun similarCreators(service: String, user: String): List<Creator> = withContext(Dispatchers.IO) {
         val url = "$SITE/${segment(service)}/user/${segment(user)}/recommended"
         val html = publicClient.newCall(Request.Builder().url(url).build()).await().requireSuccess().use { it.body!!.string() }

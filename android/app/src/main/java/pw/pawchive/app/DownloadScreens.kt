@@ -117,6 +117,7 @@ private fun DownloadManagePage(
     content: @Composable ColumnScope.(DownloadSelection) -> Unit,
 ) {
     var searching by rememberSaveable { mutableStateOf(false) }
+    val focusOnSearchOpen = remember { mutableStateOf(false) }
     var managing by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var selected by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
@@ -134,14 +135,17 @@ private fun DownloadManagePage(
     BackHandler(managing || searching) { leave() }
     Page(title, ::leave, actions = {
         if (!managing) {
-            IconButton(onClick = { searching = !searching; if (!searching) query = "" }) {
+            IconButton(onClick = {
+                searching = !searching
+                if (searching) focusOnSearchOpen.value = true else query = ""
+            }) {
                 Icon(Icons.Outlined.Search, "搜索下载")
             }
             BulkManageButton { managing = true }
         }
     }, showToolbarDivider = showToolbarDivider) {
         if (searching && !managing) {
-            ListSearchField(query, { query = it }, "搜索下载", "downloads_search_input")
+            ListSearchField(query, { query = it }, "搜索下载", "downloads_search_input", focusOnSearchOpen)
         }
         content(DownloadSelection(query, checked.takeIf { managing }) { key ->
             managing = true
@@ -189,21 +193,18 @@ fun TransferScreen(
     openPost: (Post) -> Unit = {},
     openVideo: (String) -> Unit = {}, back: () -> Unit,
 ) {
-    val transfers by app.transfers.collectAsStateWithLifecycle()
-    val works by app.downloadWorks.collectAsStateWithLifecycle()
-    val savedOrder by app.downloadWorkOrder.collectAsStateWithLifecycle()
-    val grouped = remember(transfers) { transfers.filter { it.status != "extracted" && it.postKey != null }.groupBy { it.postKey } }
-    val latest = remember(works, grouped) {
-        works.asSequence().filter { it.key in grouped }.sortedByDescending { grouped[it.key]?.firstOrNull()?.created ?: 0L }.toList()
-    }
-    val entries = remember(latest, savedOrder) {
-        val byKey = latest.associateBy { it.key }
-        orderDownloadedWorkKeys(latest.map { it.key }, savedOrder).mapNotNull(byKey::get)
-    }
-    val legacy = remember(transfers) { transfers.filter { it.postKey == null } }
+    val library by app.downloadLibrary.collectAsStateWithLifecycle()
+    val grouped = library.groups
+    val entries = library.entries
+    val legacy = library.legacy
     var clear by rememberSaveable { mutableStateOf(false) }
-    fun filtered(query: String) = entries.filter { work ->
-        matchesDownload(query, work.title, work.author, work.folder, grouped[work.key].orEmpty().joinToString(" ") { it.name })
+    fun filtered(query: String): List<DownloadWork> {
+        if (query.isBlank()) return entries
+        val terms = query.trim().split(searchWhitespace)
+        return entries.filter { work -> terms.all { term ->
+            work.title.contains(term, true) || work.author.contains(term, true) || work.folder.contains(term, true) ||
+                grouped[work.key]?.names?.any { it.contains(term, true) } == true
+        } }
     }
     if (clear) PawConfirmationDialog("清除旧下载记录？", "清除记录", { clear = false }, {
         clear = false
@@ -213,7 +214,7 @@ fun TransferScreen(
         (filtered(query).map { it.key } + legacy.filter { matchesDownload(query, it.name) }.map { "file:${it.id}" }).toSet()
     }, onDelete = { keys, done ->
         val files = keys.flatMap { key -> if (key.startsWith("file:")) listOf(key.removePrefix("file:"))
-            else grouped[key].orEmpty().map { it.id } }.toSet()
+            else grouped[key]?.ids.orEmpty() }.toSet()
         deleteDownloadSelection(app, coordinator, files, done)
     }) { state ->
         val listed = remember(entries, grouped, state.query) { filtered(state.query) }
@@ -244,10 +245,10 @@ fun TransferScreen(
             onOrder = app::reorderDownloadWorks,
         ) { key, handle ->
             val work = byKey[key] ?: return@ReorderableWorkList
-            val rows = grouped[work.key].orEmpty()
-            val cover by produceState<java.io.File?>(null, work, rows.any { it.status == "complete" }) {
+            val group = grouped[work.key]
+            val cover by produceState<java.io.File?>(null, work, (group?.completed ?: 0) > 0) {
                 value = withContext(Dispatchers.IO) { coordinator.coverFor(work) }
-                coordinator.recoverCover(work)?.let { value = it }
+                if (value == null) coordinator.recoverCover(work)?.let { value = it }
             }
             val post = remember(work.key, work.title) {
                 val parts = work.key.split(':', limit = 3)
@@ -259,7 +260,7 @@ fun TransferScreen(
                 onClick = { if (state.checked == null) openWork(work.key) else state.toggle(work.key) },
                 selected = state.checked?.contains(work.key), localCover = cover,
                 onLongPress = { state.toggle(work.key) },
-                endByline = "${rows.count { it.status == "complete" }} 个文件",
+                endByline = "${group?.completed ?: 0} 个文件",
                 endBylinePadding = 24.dp,
                 onCoverClick = post?.let { { openPost(it) } },
             ) {

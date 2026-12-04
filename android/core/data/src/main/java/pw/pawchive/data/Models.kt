@@ -25,6 +25,7 @@ data class Creator(
 ) {
     val key get() = "$service:$id"
     val avatar get() = "$SITE/icons/${segment(service)}/${segment(id)}"
+    val banner get() = "$SITE/banners/${segment(service)}/${segment(id)}"
     val timestamp get() = timeValue(updated)
 }
 
@@ -55,6 +56,7 @@ data class Post(
     val edited: JsonElement? = null,
     val file: RemoteFile? = null, val attachments: List<RemoteFile> = emptyList(),
     @SerialName("faved_seq") val favoriteSequence: JsonElement? = null,
+    val origin: String? = null,
 ) {
     val key get() = "$service:$user:$id"
     val authorKey get() = "$service:$user"

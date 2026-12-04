@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Measured centerlines rebuilt with continuous geometric curves; 16x vector coordinates. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="26dp" android:height="26dp" android:viewportWidth="448" android:viewportHeight="448">
+  <group android:scaleX="16" android:scaleY="16">
+    <path android:fillColor="#00000000" android:strokeColor="#FF000000" android:strokeWidth="1.5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M5.4,19.3A11.3,11.3 0,1 0,3.9 13.7" />
+    <path android:fillColor="#00000000" android:strokeColor="#FF000000" android:strokeWidth="1.5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M1.4,12L4.1,14.8L7.1,12" />
+    <path android:fillColor="#00000000" android:strokeColor="#FF000000" android:strokeWidth="1.5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M15.2,7.5L15.2,13.8L21.3,13.8" />
+  </group>
+</vector>

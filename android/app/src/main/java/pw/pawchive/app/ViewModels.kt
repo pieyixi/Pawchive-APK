@@ -25,11 +25,17 @@ class AppViewModel(val repo: PawRepository) : ViewModel() {
     val favoriteLibrary = repo.favoriteLibrary().stateIn(viewModelScope, SharingStarted.Eagerly, FavoriteLibrary())
     val favorites = favoriteLibrary.map { it.entries.map(FavoriteEntry::post) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
-    val history = repo.collected("history").stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val history = repo.collected("history").stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val localAuthorNames = combine(history, later, follows) { history, later, follows ->
+        val cached = repo.favoriteAuthorNames((history + later).map(Post::authorKey))
+        cached + follows.associate { it.key to it.name }
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
     val feed = repo.feed().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val transfers = repo.dao.downloads().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val downloadWorks = repo.dao.downloadWorks().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val downloadWorkOrder = repo.downloadWorkOrder.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    internal val downloadLibrary = combine(repo.dao.downloads(), repo.dao.downloadWorks(), downloadWorkOrder, ::buildDownloadLibrary)
+        .flowOn(Dispatchers.Default).distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, DownloadLibrary())
     fun reorderDownloadWorks(keys: List<String>) = action { repo.setDownloadWorkOrder(keys) }
     val deleteArchiveAfterExtract = repo.deleteArchiveAfterExtract.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
     val messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
@@ -40,6 +46,8 @@ class AppViewModel(val repo: PawRepository) : ViewModel() {
     val homeWorkLayout = combine(repo.homeWorkLayout, requestedWorkLayout) { saved, requested -> requested ?: saved }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
     val compactFeed = repo.compactFeed.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val authorSideCover = repo.authorSideCover.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    fun setAuthorSideCover(value: Boolean) = action { repo.setAuthorSideCover(value) }
     val feedPulse = MutableStateFlow(0)
     val scrollToTop = MutableSharedFlow<Int>(extraBufferCapacity = 1)
     private var feedJob: Job? = null
@@ -111,6 +119,7 @@ class HomeViewModel(
     private var request: Job? = null
     private var debounceJob: Job? = null
     private var offset = 0
+    private var ascendingCursor: AscendingWorkCursor? = null
     private var requestId = 0L
     init {
         if (initialCategory == 1) viewModelScope.launch {
@@ -157,7 +166,10 @@ class HomeViewModel(
             return
         }
         val started = android.os.SystemClock.elapsedRealtime()
-        if (!append) offset = 0
+        if (!append) {
+            offset = 0
+            ascendingCursor = null
+        }
         state.value = state.value.copy(loading = true, error = null)
         request = viewModelScope.launch {
             var cacheHit = false
@@ -209,6 +221,7 @@ class HomeViewModel(
                                 val accepted = accept(cached)
                                 if (token != requestId) return@launch
                                 offset = page.nextOffset
+                                ascendingCursor = page.ascending
                                 cacheHit = true
                                 if (accepted > 0 || !hideNovels || !page.more) {
                                     state.update { it.copy(loading = false, more = page.more) }
@@ -221,13 +234,16 @@ class HomeViewModel(
                         }
                     }
                     var cursor = offset
+                    var ascending = ascendingCursor
                     var more = true
                     val fetched = mutableListOf<Post>()
                     val pageLimit = if (hideNovels) 3 else 1
                     for (pageIndex in 0 until pageLimit) {
                         val batch = try {
                             if (popular) repo.fetchPopularPosts(cursor).let { WorkSearchPage(it, cursor + it.size, it.size == 50) }
-                            else withTimeoutOrNull(20_000) { repo.searchWorkPage(q, cursor, mediaOnly && !hideNovels, options, firstNetworkPage) }
+                            else withTimeoutOrNull(if (options.workOrder == "asc") 35_000 else 20_000) {
+                                repo.searchWorkPage(q, cursor, mediaOnly && !hideNovels, options, firstNetworkPage, ascending)
+                            }
                                 ?: throw java.io.IOException("网站响应较慢，请重试")
                         } catch (e: Exception) {
                             if (e is CancellationException) throw e
@@ -241,12 +257,14 @@ class HomeViewModel(
                         fetched += batch.rawPosts
                         more = batch.more
                         cursor = batch.nextOffset
+                        ascending = batch.ascending
                         firstNetworkPage = false
                         if (!more || accepted > 0) break
                     }
-                    if (!append && !popular && !cacheHit) repo.storeWorkPage(cache, WorkSearchPage(fetched, cursor, more))
+                    if (!append && !popular && !cacheHit) repo.storeWorkPage(cache, WorkSearchPage(fetched, cursor, more, ascending))
                     if (token != requestId) return@launch
                     offset = cursor
+                    ascendingCursor = ascending
                     state.update { it.copy(loading = false, more = more) }
                 }
             } catch (e: Exception) { if (e is CancellationException) throw e; if (token == requestId) state.value = state.value.copy(loading = false, error = e.message ?: "加载失败") }
@@ -255,42 +273,81 @@ class HomeViewModel(
     }
 }
 
-data class AuthorState(val creator: Creator? = null, val posts: List<Post> = emptyList(), val loading: Boolean = true, val more: Boolean = true, val error: String? = null)
+data class AuthorState(val creator: Creator? = null, val posts: List<Post> = emptyList(), val loading: Boolean = true,
+    val more: Boolean = true, val error: String? = null, val query: String = "", val oldest: Boolean = false)
 class AuthorViewModel(private val repo: PawRepository, val service: String, val user: String) : ViewModel() {
     val state = MutableStateFlow(AuthorState())
     private val _similarCreators = MutableStateFlow<List<Creator>>(emptyList())
     val similarCreators = _similarCreators.asStateFlow()
     private var offset = 0
-    private var loading = false
+    private var request: Job? = null
+    private var generation = 0
     init {
         load(false)
         viewModelScope.launch {
-            try {
-                withTimeoutOrNull(8_000) { repo.similarCreators(service, user) }?.let { _similarCreators.value = it }
-            } catch (e: java.io.IOException) {
-                // Recommendations are optional. Keep the author's profile and works available.
-            }
+            try { withTimeoutOrNull(8_000) { repo.author(service, user) }?.let { creator -> state.update { it.copy(creator = creator) } } }
+            catch (e: Exception) { if (e is CancellationException) throw e }
         }
-    }
-    fun load(append: Boolean) {
-        if (loading || (append && !state.value.more)) return
-        loading = true
         viewModelScope.launch {
             try {
-                val cache = "public:author:$service:$user"
+                withTimeoutOrNull(8_000) { repo.similarCreators(service, user) }?.let { _similarCreators.value = it }
+            } catch (e: Exception) { if (e is CancellationException) throw e }
+        }
+    }
+    fun search(query: String) {
+        if (query == state.value.query) return
+        restart(query, state.value.oldest, debounce = true)
+    }
+    fun order(oldest: Boolean) {
+        if (oldest == state.value.oldest) return
+        restart(state.value.query, oldest, debounce = false)
+    }
+    private fun restart(query: String, oldest: Boolean, debounce: Boolean) {
+        request?.cancel()
+        generation++
+        state.update { it.copy(query = query, oldest = oldest, posts = emptyList(), loading = true, more = true, error = null) }
+        offset = 0
+        request = null
+        load(false, debounce)
+    }
+    fun load(append: Boolean, debounce: Boolean = false) {
+        if (request?.isActive == true || (append && !state.value.more)) return
+        val token = generation
+        val query = state.value.query.trim()
+        val oldest = state.value.oldest
+        val force = state.value.error != null
+        state.update { it.copy(loading = true, error = null) }
+        request = viewModelScope.launch {
+            try {
+                if (debounce) delay(280)
+                val cache = "public:author:$service:$user:$oldest:$query"
                 if (!append) {
-                    val rows = repo.cachedPosts(cache)
-                    state.value = state.value.copy(posts = rows, loading = true)
-                    state.value = state.value.copy(creator = repo.author(service, user))
+                    val cached = repo.cachedWorkPage(cache)
+                    if (cached != null) {
+                        state.update { it.copy(posts = cached.page.rawPosts) }
+                        if (!force && System.currentTimeMillis() - cached.checkedAt in 0 until 300_000L) {
+                            offset = cached.page.nextOffset
+                            state.update { it.copy(loading = false, more = cached.page.more) }
+                            return@launch
+                        }
+                    }
                     offset = 0
                 }
-                val batch = repo.api.authorPosts(service, user, offset)
-                state.value = state.value.copy(posts = if (append) (state.value.posts + batch).distinctBy { it.key } else batch, loading = false, more = batch.size == 50, error = null)
-                offset += batch.size
-                if (!append) repo.storePosts(cache, batch.map { it.compact() })
-                repo.backfillDownloadArtwork(batch)
-            } catch (e: Exception) { if (e is CancellationException) throw e; state.value = state.value.copy(loading = false, error = e.message ?: "加载失败") }
-            finally { loading = false }
+                val page = repo.authorWorkPage(service, user, query, offset, oldest, firstPage = !append)
+                if (token != generation) return@launch
+                state.update { it.copy(posts = if (append) (it.posts + page.rawPosts).distinctBy(Post::key) else page.rawPosts,
+                    loading = false, more = page.more, error = null) }
+                offset = page.nextOffset
+                viewModelScope.launch {
+                    try {
+                        if (!append) repo.storeWorkPage(cache, page)
+                        repo.backfillDownloadArtwork(page.rawPosts)
+                    } catch (e: Exception) { if (e is CancellationException) throw e }
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                if (token == generation) state.update { it.copy(loading = false, error = e.message ?: "加载失败") }
+            }
         }
     }
 }

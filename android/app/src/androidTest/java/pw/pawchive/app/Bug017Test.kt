@@ -42,7 +42,7 @@ class Bug017Test {
             lateinit var vm: HomeViewModel
             compose.runOnUiThread {
                 val app = androidx.lifecycle.ViewModelProvider(compose.activity, vmFactory { AppViewModel(repo) })["017-app", AppViewModel::class.java]
-                compose.activity.setContent { PawTheme(true) { HomeScreen(app, {}, {}, {}) } }
+                compose.activity.setContent { PawTheme(true) { HomeScreen(app, {}, {}, {}, {}) } }
             }
             compose.waitForIdle()
             compose.runOnUiThread { vm = androidx.lifecycle.ViewModelProvider(compose.activity)["home-page-1", HomeViewModel::class.java] }

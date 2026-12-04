@@ -57,6 +57,7 @@ internal fun FavoritesScreen(
     }
     var query by rememberSaveable(owner, folderId) { mutableStateOf("") }
     var searching by rememberSaveable(owner, folderId) { mutableStateOf(false) }
+    val focusOnSearchOpen = remember(owner, folderId) { mutableStateOf(false) }
     var managing by rememberSaveable(owner, folderId) { mutableStateOf(initialManaging && folderId != null) }
     var selections by rememberSaveable(owner, folderId) { mutableStateOf(arrayListOf<String>()) }
     val selectable = remember(works, library.folders, folderId) {
@@ -121,7 +122,12 @@ internal fun FavoritesScreen(
 
     Page(folder?.name ?: "我的收藏", ::back, actions = {
         if (ready && !managing) {
-            IconButton(onClick = { if (searching) closeSearch() else searching = true }) { Icon(Icons.Outlined.Search, "搜索收藏") }
+            IconButton(onClick = {
+                if (searching) closeSearch() else {
+                    focusOnSearchOpen.value = true
+                    searching = true
+                }
+            }) { Icon(Icons.Outlined.Search, "搜索收藏") }
             if (folderId == null) IconButton(onClick = { closeSearch(); creating = true }) {
                 Icon(Icons.Outlined.Add, "创建收藏夹")
             } else BulkManageButton { closeSearch(); managing = true }
@@ -131,7 +137,7 @@ internal fun FavoritesScreen(
             StatusContent(true)
         } else {
             if (searching) {
-                ListSearchField(query, { query = it }, "搜索收藏", "favorites_search_input")
+                ListSearchField(query, { query = it }, "搜索收藏", "favorites_search_input", focusOnSearchOpen)
             }
             if (folderId == null && !searching) {
                 val counts = remember(library.entries) { library.entries.groupingBy { it.folderId }.eachCount() }

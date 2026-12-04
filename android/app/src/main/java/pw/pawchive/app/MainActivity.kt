@@ -16,6 +16,7 @@ import pw.pawchive.media.installImageLoader
 class AppContainer(context: Application) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     internal val navigationIcons = NavigationIconCache(context, scope)
+    internal val profileIcons = ProfileIconCache(context, scope)
     val repository = PawRepository(context, scope)
     internal val updater by lazy { AppUpdater(context, scope, repository.publicClient) }
     val downloads = DownloadCoordinator(context, repository)

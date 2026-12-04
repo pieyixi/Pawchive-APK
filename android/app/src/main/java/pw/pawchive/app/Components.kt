@@ -101,6 +101,11 @@ fun FollowButton(selected: Boolean, onClick: () -> Unit) {
     ConfirmedFollow(selected, onClick, ReferenceMetrics.DetailFollowWidth, ReferenceMetrics.DetailFollowHeight, ReferenceMetrics.DetailFollowRadius, 12.sp, "compact_follow")
 }
 @Composable
+internal fun UnblockButton(onClick: () -> Unit) {
+    ReferenceFollow(true, onClick, ReferenceMetrics.DetailFollowWidth, ReferenceMetrics.DetailFollowHeight,
+        ReferenceMetrics.DetailFollowRadius, 12.sp, "unblock", label = "取消屏蔽", showSymbol = false)
+}
+@Composable
 fun DetailFollowButton(selected: Boolean, onClick: () -> Unit) {
     ConfirmedFollow(selected, onClick, ReferenceMetrics.DetailFollowWidth, ReferenceMetrics.DetailFollowHeight, ReferenceMetrics.DetailFollowRadius, 12.sp, "detail_follow")
 }
@@ -149,17 +154,20 @@ private fun FollowConfirmation(selected: Boolean, creatorName: String?, dismiss:
     }
 }
 @Composable
-private fun ReferenceFollow(selected: Boolean, onClick: () -> Unit, width: Dp, height: Dp, radius: Dp, textSize: TextUnit, tag: String) {
+private fun ReferenceFollow(selected: Boolean, onClick: () -> Unit, width: Dp, height: Dp, radius: Dp, textSize: TextUnit, tag: String,
+    label: String? = null, showSymbol: Boolean = true) {
     val dark = MaterialTheme.colorScheme.background.luminance() < .5f
     val background = if (selected) { if (dark) MaterialTheme.colorScheme.surfaceVariant else androidx.compose.ui.graphics.Color(0xFFE4E5E9) } else Pink
     val color = if (selected) { if (dark) MaterialTheme.colorScheme.onSurfaceVariant else androidx.compose.ui.graphics.Color(0xFF969AA0) } else androidx.compose.ui.graphics.Color.White
     val interaction = remember { MutableInteractionSource() }
     Box(Modifier.width(width).height(48.dp).clickable(interactionSource = interaction, indication = null, role = androidx.compose.ui.semantics.Role.Button, onClick = onClick).testTag("${tag}_touch"), contentAlignment = Alignment.Center) {
         Row(Modifier.width(width).height(height).clip(RoundedCornerShape(radius)).background(background).indication(interaction, ripple(bounded = true)).testTag("${tag}_visual"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-            if (selected) Icon(Icons.Outlined.Menu, null, Modifier.size(12.dp), tint = color)
-            else Text("+", color = color, fontSize = textSize, maxLines = 1)
-            Spacer(Modifier.width(4.dp))
-            Text(if (selected) "已关注" else "关注", color = color, fontSize = textSize, maxLines = 1, softWrap = false)
+            if (showSymbol) {
+                if (selected) Icon(Icons.Outlined.Menu, null, Modifier.size(12.dp), tint = color)
+                else Text("+", color = color, fontSize = textSize, maxLines = 1)
+                Spacer(Modifier.width(4.dp))
+            }
+            Text(label ?: if (selected) "已关注" else "关注", color = color, fontSize = textSize, maxLines = 1, softWrap = false)
         }
     }
 }
@@ -194,11 +202,16 @@ fun WorkCard(
     selected: Boolean? = null,
     onLongPress: (() -> Unit)? = null,
     dragHandle: @Composable () -> Unit = {},
+    knownAuthor: String? = null,
+    sectionStart: Boolean = false,
     onClick: () -> Unit,
 ) {
-    var author by remember(post.authorKey) { mutableStateOf(post.user) }
-    LaunchedEffect(post.authorKey) {
-        runCatching { app.repo.author(post.service, post.user) }.onSuccess { author = it.name.ifBlank { post.user } }
+    var resolvedAuthor by remember(post.authorKey) { mutableStateOf(post.user) }
+    val author = knownAuthor ?: resolvedAuthor
+    LaunchedEffect(post.authorKey, knownAuthor) {
+        if (knownAuthor != null) return@LaunchedEffect
+        // Local library pages supply cached names without starting one lookup per visible row.
+        runCatching { app.repo.author(post.service, post.user) }.onSuccess { resolvedAuthor = it.name.ifBlank { post.user } }
             .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
     }
     val trailing: @Composable () -> Unit = {
@@ -208,7 +221,7 @@ fun WorkCard(
         }
     }
     if (layout == HomeWorkLayout.SIDE_COVER) {
-        SideWorkCard(post, author, onClick, selected = selected, onLongPress = onLongPress, trailing = trailing)
+        SideWorkCard(post, author, onClick, selected = selected, onLongPress = onLongPress, sectionStart = sectionStart, trailing = trailing)
         return
     }
     if (layout == HomeWorkLayout.LARGE_COVER) {
@@ -261,6 +274,7 @@ internal fun SideWorkCard(
     endByline: String? = null,
     endBylinePadding: Dp = 0.dp,
     onCoverClick: (() -> Unit)? = null,
+    sectionStart: Boolean = false,
     trailing: @Composable () -> Unit,
 ) {
     val interactions = remember { MutableInteractionSource() }
@@ -282,11 +296,11 @@ internal fun SideWorkCard(
         ).semantics { contentDescription = "作品封面" }
     } else Modifier
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).testTag("work_side_cover")) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 88.dp).clipToBounds().drawWithContent {
+        Row(Modifier.fillMaxWidth().heightIn(min = if (sectionStart) 74.dp else 88.dp).clipToBounds().drawWithContent {
             drawContent()
             if (pressed) drawRect(pressColor)
         }.then(interaction)
-            .padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
+            .padding(start = 12.dp, top = if (sectionStart) 0.dp else 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(11.dp)) {

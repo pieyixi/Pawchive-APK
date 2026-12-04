@@ -23,9 +23,6 @@ import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.pager.*
 import androidx.compose.foundation.shape.*
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -42,8 +39,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -106,22 +101,18 @@ fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
     }
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Box(Modifier.size(48.dp).clickable { filtering = false; onMine() }, contentAlignment = Alignment.Center) { Avatar(null) }
+            Box(Modifier.size(48.dp).clickable { filtering = false; onMine() }, contentAlignment = Alignment.Center) { UserProfileAvatar(app, Modifier.size(44.dp)) }
             if (category == 1) {
                 Box(Modifier.weight(1f).height(48.dp).quietClick { filtering = false; onWorkSearch(filters) },
                     contentAlignment = Alignment.Center) {
                     HomeSearchOutline("", "搜索作品", inputStyle) {}
                 }
-            } else BasicTextField(value = query, onValueChange = vm::query, modifier = Modifier.weight(1f).height(48.dp).testTag("home_search_input")
+            } else SearchInput(query, vm::query, "搜索作者", Modifier.weight(1f).height(48.dp).testTag("home_search_input")
                     .pointerInput(Unit) {
                         awaitEachGesture { awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial); filtering = false; clearAfterIme = false }
                     }
-                    .onFocusChanged { searchFocused = it.isFocused; if (it.isFocused) filtering = false }, singleLine = true,
-                textStyle = inputStyle, cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { clearAfterIme = true; keyboard?.hide(); vm.load(false, force = true) }),
-                decorationBox = { input ->
-                    HomeSearchOutline(query, "搜索作者", inputStyle, { vm.query("") }, input)
-                })
+                    .onFocusChanged { searchFocused = it.isFocused; if (it.isFocused) filtering = false },
+                onSubmit = { clearAfterIme = true; keyboard?.hide(); vm.load(false, force = true) })
         }
         Box(Modifier.fillMaxWidth()) {
             Box(Modifier.align(Alignment.Center)) { PagerTabStrip(listOf("作者", "作品"), pager, beforeChange = { filtering = false; focus.clearFocus() }) }
@@ -236,83 +227,7 @@ fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
 }
 
 @Composable
-fun AuthorScreen(vm: AuthorViewModel, app: AppViewModel, onBack: () -> Unit, onPost: (Post) -> Unit, onAuthor: (Creator) -> Unit) {
-    val state by vm.state.collectAsStateWithLifecycle()
-    val follows by app.follows.collectAsStateWithLifecycle()
-    val blocked by app.blocked.collectAsStateWithLifecycle()
-    val similar by vm.similarCreators.collectAsStateWithLifecycle()
-    val visibleSimilar = remember(similar, blocked) {
-        val blockedKeys = blocked.mapTo(HashSet()) { it.key }
-        similar.filterNot { it.key in blockedKeys }
-    }
-    val grid = rememberLazyGridState()
-    val similarRow = rememberLazyListState()
-    val scope = rememberCoroutineScope()
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    val transition = updateTransition(expanded && visibleSimilar.isNotEmpty(), label = "Similar creators")
-    val angle by transition.animateFloat(transitionSpec = { PawMotion.section() }, label = "Chevron") { if (it) 180f else 0f }
-    val postCount = state.posts.size
-    val nearEnd by remember(grid, postCount) {
-        derivedStateOf { (grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= postCount - 6 }
-    }
-    LaunchedEffect(nearEnd, postCount, state.loading, state.more, state.error) {
-        if (postCount > 0 && nearEnd && !state.loading && state.more && state.error == null) vm.load(true)
-    }
-    Page(state.creator?.name ?: "作者", onBack) {
-        Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 4.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
-                Avatar(state.creator, Modifier.size(64.dp).clip(CircleShape).testTag("author_top_avatar")
-                    .clickable(onClickLabel = "作品回到顶部", role = Role.Button) {
-                        if (grid.canScrollBackward) scope.launch { grid.animateScrollToItem(0) }
-                    })
-                Spacer(Modifier.weight(1f))
-                state.creator?.let { creator -> ProfileFollowButton(follows.any { it.key == creator.key }, { app.follow(creator) }) }
-            }
-            AuthorName(state.creator?.name?.ifBlank { vm.user } ?: vm.user, canCopy = state.creator != null) {
-                app.messages.tryEmit(AuthorNameCopied)
-            }
-            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(vm.service, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-                if (visibleSimilar.isNotEmpty()) {
-                    Row(Modifier.heightIn(min = 48.dp)
-                        .testTag("similar_creators_toggle")
-                        .semantics { stateDescription = if (expanded) "已展开" else "已收起" }
-                        .clickable(interactionSource = null, indication = null, role = Role.Button) { expanded = !expanded }
-                        .padding(start = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Text("相似作者", fontSize = 13.sp)
-                        Icon(Icons.Outlined.ExpandMore, null, Modifier.padding(start = 4.dp).size(18.dp)
-                            .graphicsLayer { rotationZ = angle })
-                    }
-                }
-            }
-        }
-        transition.AnimatedVisibility(visible = { it }, enter = expandVertically(PawMotion.section(), expandFrom = Alignment.Top),
-            exit = shrinkVertically(PawMotion.section(), shrinkTowards = Alignment.Top)) {
-            LazyRow(state = similarRow, modifier = Modifier.fillMaxWidth().testTag("similar_creators_row"),
-                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                items(visibleSimilar, key = { it.key }) { creator ->
-                    Column(Modifier.width(76.dp).clip(RoundedCornerShape(6.dp)).clickable { onAuthor(creator) }
-                        .padding(vertical = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Avatar(creator, Modifier.size(48.dp))
-                        Text(creator.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 11.sp,
-                            modifier = Modifier.padding(top = 6.dp))
-                    }
-                }
-            }
-        }
-        HorizontalDivider(Modifier.testTag("author_works_divider"), color = MaterialTheme.colorScheme.outlineVariant)
-        LazyVerticalGrid(GridCells.Fixed(2), state = grid, modifier = Modifier.weight(1f).testTag("author_works_grid"),
-            contentPadding = PaddingValues(6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            items(state.posts, key = { it.key }) { post -> WorkCard(post, app) { onPost(post) } }
-            item(span = { GridItemSpan(maxLineSpan) }) { if (state.loading || state.error != null || state.posts.isEmpty()) StatusContent(state.loading, state.error) { vm.load(false) } }
-        }
-    }
-}
-
-@Composable
-private fun AuthorName(name: String, canCopy: Boolean, onCopied: () -> Unit) {
+internal fun AuthorName(name: String, canCopy: Boolean, onCopied: () -> Unit) {
     val context = LocalContext.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -425,14 +340,14 @@ fun FeedScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
 }
 
 @Composable
-private fun HomeLayoutButton(layout: HomeWorkLayout, modifier: Modifier, cycle: () -> Unit) {
+internal fun HomeLayoutButton(layout: HomeWorkLayout, modifier: Modifier, tag: String = "home_work_layout", cycle: () -> Unit) {
     val label = when (layout) {
         HomeWorkLayout.TWO_COLUMNS -> "双列"
         HomeWorkLayout.LARGE_COVER -> "单列大封面"
         HomeWorkLayout.SIDE_COVER -> "单列左封面"
     }
     val tint = MaterialTheme.colorScheme.onSurfaceVariant
-    Box(modifier.size(44.dp).testTag("home_work_layout").semantics {
+    Box(modifier.size(44.dp).testTag(tag).semantics {
         contentDescription = "切换作品布局"
         stateDescription = label
     }.clickable(role = Role.Button, onClick = cycle), contentAlignment = Alignment.Center) {

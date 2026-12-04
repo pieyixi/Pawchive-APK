@@ -3,7 +3,12 @@ package pw.pawchive.data
 val Post.hasVisualMedia: Boolean get() = files.any { it.isImage || it.isVideo }
 fun List<Post>.visibleWorks(mediaOnly: Boolean): List<Post> = if (mediaOnly) filter { it.hasVisualMedia } else this
 
-data class WorkSearchPage(val rawPosts: List<Post>, val nextOffset: Int, val more: Boolean)
+data class WorkSearchPage(
+    val rawPosts: List<Post>,
+    val nextOffset: Int,
+    val more: Boolean,
+    val ascending: AscendingWorkCursor? = null,
+)
 
 /** Filtering never changes the server offset. Bound sparse searches to three requests per load. */
 suspend fun loadWorkSearchPage(api: PawApi, query: String, offset: Int, mediaOnly: Boolean, filters: SearchFilters = SearchFilters()): WorkSearchPage {
@@ -21,7 +26,13 @@ suspend fun loadWorkSearchPage(api: PawApi, query: String, offset: Int, mediaOnl
 }
 
 @kotlinx.serialization.Serializable
-data class SearchPageCursor(val nextOffset: Int, val more: Boolean, val checkedAt: Long, val rawCount: Int)
+data class SearchPageCursor(
+    val nextOffset: Int,
+    val more: Boolean,
+    val checkedAt: Long,
+    val rawCount: Int,
+    val ascending: AscendingWorkCursor? = null,
+)
 data class CachedWorkPage(val page: WorkSearchPage, val checkedAt: Long)
 
 /** Walk real server pages backwards; a partial oldest page does not mean exhaustion. */

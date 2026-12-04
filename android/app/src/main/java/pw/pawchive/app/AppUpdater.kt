@@ -156,9 +156,10 @@ internal class AppUpdater(private val app: Application, private val scope: Corou
         val file = state.ready
         if (file != null && launchedFile != file.absolutePath) { launchedFile = file.absolutePath; requestInstall(file) }
     }
-    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).quietClick(!state.busy) { localError = null; updater.check() }.padding(horizontal = 20.dp).testTag("settings_check_update"), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-        Text("检查更新", Modifier.weight(1f))
-        Text(state.message.ifEmpty { "GitHub" }, Modifier.widthIn(max = 190.dp), fontSize = 12.sp, maxLines = 2,
+    SettingsRow("检查更新", "当前版本：${BuildConfig.VERSION_NAME}",
+        Modifier.testTag("settings_check_update").quietClick(!state.busy) { localError = null; updater.check() }) {
+        val status = localError ?: state.message
+        if (status.isNotBlank()) Text(status, Modifier.widthIn(max = 160.dp), fontSize = 13.sp, maxLines = 2,
             textAlign = androidx.compose.ui.text.style.TextAlign.End, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
     }

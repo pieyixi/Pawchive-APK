@@ -143,7 +143,7 @@ internal fun ReorderableWorkList(
         }
     }, state = listState) {
         if (keys.isEmpty() && emptyMessage != null) item { StatusContent(false, emptyMessage) }
-        items(displayed, key = { it }) { key ->
+        items(displayed, key = { it }, contentType = { "work-row" }) { key ->
             val active = dragged == key
             val position = displayed.indexOf(key)
             fun moveOne(offset: Int): Boolean {

@@ -59,6 +59,8 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
     val feedStack = rememberNavBackStack(FeedKey)
     val mineStack = rememberNavBackStack(MineKey)
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    var returning by remember { mutableStateOf(false) }
+    var searchReturn by remember { mutableStateOf(false) }
     val stack = when (tab) { 1 -> feedStack; 2 -> mineStack; else -> homeStack }
     BackHandler(enabled = stack.size == 1 && tab != 0) { tab = 0 }
     LaunchedEffect(incoming) {
@@ -78,11 +80,20 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
     }
     val context = LocalContext.current
     val focus = LocalFocusManager.current
-    fun open(key: NavKey) { focus.clearFocus(); if (stack.lastOrNull() != key) stack.add(key) }
-    fun back() { focus.clearFocus(); if (stack.size > 1) stack.removeLastOrNull() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    fun open(key: NavKey) {
+        if (stack.lastOrNull() == key) return
+        focus.clearFocus(force = true)
+        keyboard?.hide()
+        returning = false
+        searchReturn = false
+        stack.add(key)
+    }
+    fun back() { focus.clearFocus(); if (stack.size > 1) { returning = true; searchReturn = stack.lastOrNull() is WorkSearchKey; stack.removeLastOrNull() } }
     val download = rememberWorkDownload(container.downloads) { app.messages.tryEmit(it) }
     val holder = rememberSaveableStateHolder()
     val viewModelDecorator = rememberViewModelStoreNavEntryDecorator<NavKey>()
+    val pageLayerDecorator = rememberPageLayerDecorator(stack.toList(), returning, searchReturn)
     val latestOpen by rememberUpdatedState<(NavKey) -> Unit>({ open(it) })
     val latestBack by rememberUpdatedState<() -> Unit>({ back() })
     val currentDestination by rememberUpdatedState(stack.lastOrNull())
@@ -124,7 +135,7 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
             entry<AuthorKey> { key ->
                 val vm: AuthorViewModel = viewModel(factory = vmFactory { AuthorViewModel(repo, key.service, key.user) })
                 AuthorScreen(vm, app, { latestBack() }, { latestOpen(PostKey(it.service, it.user, it.id, it.cover)) },
-                    { latestOpen(AuthorKey(it.service, it.id)) })
+                    { latestOpen(AuthorKey(it.service, it.id)) }, active = currentDestination == key)
             }
             entry<PostKey> { key ->
                 val vm: DetailViewModel = viewModel(factory = vmFactory { DetailViewModel(repo, key.service, key.user, key.post) })
@@ -163,7 +174,7 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
             }
             entry<LoginKey> { LoginScreen(app) { latestBack() } }
             entry<SettingsKey> { SettingsScreen(app, back = { latestBack() }) { latestOpen(SettingsSectionKey(it)) } }
-            entry<SettingsSectionKey> { key -> SettingsSectionScreen(key.section, app, latestDark, { app.action { repo.setDark(!latestDark) } }, { latestBack() }) }
+            entry<SettingsSectionKey> { key -> SettingsSectionScreen(key.section, app, latestDark, { app.action { repo.setDark(!latestDark) } }, { latestBack() }, { latestOpen(SettingsSectionKey(it)) }) }
         }
     }
     Surface(Modifier.fillMaxSize()) {
@@ -186,7 +197,7 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
                         slideInHorizontally(PawMotion.page()) { -sign * it / 4 } togetherWith
                             slideOutHorizontally(PawMotion.page()) { sign * it }
                     },
-                    entryDecorators = listOf(rememberSaveableStateHolderNavEntryDecorator(), viewModelDecorator),
+                    entryDecorators = listOf(rememberSaveableStateHolderNavEntryDecorator(), viewModelDecorator, pageLayerDecorator),
                     entryProvider = provider)
             }
         }
