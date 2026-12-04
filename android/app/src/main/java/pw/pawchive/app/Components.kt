@@ -32,6 +32,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import coil3.compose.AsyncImage
 import pw.pawchive.data.*
 import pw.pawchive.media.PreviewImage
@@ -61,14 +63,17 @@ fun PagerTabStrip(labels: List<String>, pager: PagerState, tabWidth: Dp = 88.dp,
 }
 
 @Composable
-fun Page(title: String, onBack: () -> Unit, actions: @Composable RowScope.() -> Unit = {}, content: @Composable ColumnScope.() -> Unit) {
+fun Page(
+    title: String, onBack: () -> Unit, actions: @Composable RowScope.() -> Unit = {}, showToolbarDivider: Boolean = true,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
             Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(end = 16.dp).testTag("page_title"))
             actions()
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        if (showToolbarDivider) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         content()
     }
 }
@@ -255,6 +260,7 @@ internal fun SideWorkCard(
     onLongPress: (() -> Unit)? = null,
     endByline: String? = null,
     endBylinePadding: Dp = 0.dp,
+    onCoverClick: (() -> Unit)? = null,
     trailing: @Composable () -> Unit,
 ) {
     val interactions = remember { MutableInteractionSource() }
@@ -263,10 +269,18 @@ internal fun SideWorkCard(
     val interaction = when {
         selected != null -> Modifier.toggleable(selected, interactions, indication = null, role = Role.Checkbox) { onClick() }
         onLongPress != null -> Modifier.combinedClickable(
-            interactions, indication = null, onLongClickLabel = "批量管理", onClick = onClick, onLongClick = onLongPress,
+            interactions, indication = null, onClickLabel = "打开下载文件".takeIf { onCoverClick != null },
+            onLongClickLabel = "批量管理", onClick = onClick, onLongClick = onLongPress,
         )
         else -> Modifier.clickable(interactions, indication = null, onClick = onClick)
     }
+    val coverInteraction = if (onCoverClick != null && selected == null) {
+        Modifier.combinedClickable(
+            interactions, indication = null, onClickLabel = "打开作品详情",
+            onLongClickLabel = "批量管理".takeIf { onLongPress != null },
+            onClick = onCoverClick, onLongClick = onLongPress,
+        ).semantics { contentDescription = "作品封面" }
+    } else Modifier
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).testTag("work_side_cover")) {
         Row(Modifier.fillMaxWidth().heightIn(min = 88.dp).clipToBounds().drawWithContent {
             drawContent()
@@ -276,7 +290,7 @@ internal fun SideWorkCard(
             verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-                WorkCover(post, Modifier.size(116.dp, 66.dp), selected, localCover)
+                WorkCover(post, Modifier.size(116.dp, 66.dp).then(coverInteraction), selected, localCover)
                 Column(Modifier.weight(1f)) {
                     Text(post.title.ifBlank { "无标题" }, fontSize = 14.sp, lineHeight = 19.sp, maxLines = 2,
                         overflow = TextOverflow.Ellipsis)

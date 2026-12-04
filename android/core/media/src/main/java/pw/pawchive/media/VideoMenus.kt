@@ -7,16 +7,18 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.*
 
 private val menuPink=Color(0xFFFF6699)
 private val rates=listOf(2f,1.5f,1.25f,1f,.75f,.5f)
 private fun rateText(rate:Float)=when(rate) { 2f->"2.0";1f->"1.0";.5f->"0.5";else->rate.toString() }
-@Composable private fun PlainOption(text:String,selected:Boolean=false,color:Color,onClick:()->Unit,modifier:Modifier=Modifier,fontSize:TextUnit=14.sp) {
+@Composable private fun PlainOption(text:String,selected:Boolean=false,color:Color,onClick:()->Unit,modifier:Modifier=Modifier) {
     Box(modifier.clickable(interactionSource=remember { androidx.compose.foundation.interaction.MutableInteractionSource() },indication=null,onClick=onClick),contentAlignment=Alignment.Center) {
         if(text=="稍后再看" || text=="下载文件") Row(Modifier.fillMaxWidth().padding(horizontal=16.dp),verticalAlignment=Alignment.CenterVertically) { VideoGlyph(if(text=="稍后再看") "later" else "download",Modifier.size(22.dp),color);Spacer(Modifier.width(10.dp));Text(text,color=color,fontSize=16.sp) }
-        else Text(text,color=if(selected) menuPink else color,fontSize=fontSize,maxLines=1,textAlign=TextAlign.Center)
+        else Text(text,color=if(selected) menuPink else color,fontSize=14.sp,maxLines=1,textAlign=TextAlign.Center)
     }
 }
 
@@ -54,7 +56,22 @@ private fun rateText(rate:Float)=when(rate) { 2f->"2.0";1f->"1.0";.5f->"0.5";els
     } else {
         Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha=.45f)).clickable(interactionSource=remember { androidx.compose.foundation.interaction.MutableInteractionSource() },indication=null,onClick=dismiss))
         if(panel=="speed") Column(Modifier.fillMaxHeight().width(138.dp).background(Color.Black.copy(alpha=.8f)).padding(vertical=32.dp)) {
-            rates.forEach { rate -> PlainOption(rateText(rate)+"X",speed==rate,Color.White,{selectRate(rate);dismiss()},Modifier.fillMaxWidth().weight(1f),fontSize=18.sp) }
+            rates.forEach { rate ->
+                Box(
+                    Modifier.fillMaxWidth().weight(1f).clickable(
+                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                        indication = null,
+                    ) { selectRate(rate); dismiss() },
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        rateText(rate) + "X", Modifier.padding(start = 39.dp),
+                        color = if (speed == rate) menuPink else Color.White,
+                        fontSize = 14.sp, fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Normal,
+                        letterSpacing = 0.2.sp, maxLines = 1, softWrap = false,
+                    )
+                }
+            }
         } else Column(Modifier.width(360.dp).fillMaxHeight().background(Color.Black.copy(alpha=.65f)).verticalScroll(rememberScrollState()).padding(16.dp),verticalArrangement=Arrangement.spacedBy(20.dp)) {
             if (!localPlayback) Row(horizontalArrangement=Arrangement.spacedBy(24.dp)) {
                     listOf("稍后再看" to onLater,"下载文件" to onDownload,"复制链接" to onCopy).forEach { (label,action) -> Column(Modifier.width(80.dp).clickable {action();dismiss()},horizontalAlignment=Alignment.CenterHorizontally) {

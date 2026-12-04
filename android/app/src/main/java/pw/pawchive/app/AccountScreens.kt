@@ -1,6 +1,8 @@
 package pw.pawchive.app
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -14,6 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
@@ -25,6 +28,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation3.runtime.NavKey
 import kotlinx.coroutines.*
 import pw.pawchive.data.*
+import pw.pawchive.download.DownloadGalleryVisibility
 
 
 @Composable
@@ -277,6 +281,8 @@ internal fun SettingsSectionScreen(section: String, app: AppViewModel, dark: Boo
                     SettingsSwitch("解压后删除压缩包", delete, "settings_delete_archive", "解压成功后删除原压缩包") {
                         app.action { app.repo.setDeleteArchiveAfterExtract(it) }
                     }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    DownloadGallerySetting(app)
                 }
                 "appearance" -> SettingsSwitch("深色主题", dark, "settings_dark_switch") { toggle() }
                 "about" -> {
@@ -306,14 +312,54 @@ private fun SettingsPage(title: String, back: () -> Unit, content: @Composable C
 }
 
 @Composable
-private fun SettingsSwitch(label: String, checked: Boolean, tag: String, subtitle: String? = null, change: (Boolean) -> Unit) {
+private fun SettingsSwitch(label: String, checked: Boolean, tag: String, subtitle: String? = null,
+    enabled: Boolean = true, change: (Boolean) -> Unit,
+) {
     Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 16.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f).padding(end = 12.dp)) {
             Text(label)
             if (subtitle != null) Text(subtitle, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Switch(checked, change, Modifier.testTag(tag).semantics { contentDescription = label })
+        Switch(checked, change, Modifier.testTag(tag).semantics { contentDescription = label }, enabled = enabled)
+    }
+}
+
+@Composable
+private fun DownloadGallerySetting(app: AppViewModel) {
+    val context = LocalContext.current.applicationContext
+    val visibility = remember(context) { DownloadGalleryVisibility(context) }
+    var hidden by remember { mutableStateOf<Boolean?>(null) }
+    var working by remember { mutableStateOf(false) }
+    var pending by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(visibility) { hidden = visibility.isHidden() }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        val desired = pending
+        pending = null
+        if (tree != null && desired != null) {
+            working = true
+            app.action {
+                try {
+                    if (visibility.setHidden(desired, tree)) hidden = desired
+                } finally { working = false }
+            }
+        }
+    }
+    SettingsSwitch("在相册中隐藏下载内容", hidden == true, "settings_hide_gallery",
+        "应用到 Pawchive 下载和解压的图片、视频", enabled = hidden != null && pending == null && !working) { desired ->
+        working = true
+        app.action {
+            try {
+                if (visibility.setHidden(desired)) hidden = desired
+                else {
+                    pending = desired
+                    picker.launch(visibility.initialDirectory)
+                }
+            } catch (error: Exception) {
+                pending = null
+                throw error
+            } finally { working = false }
+        }
     }
 }
 

@@ -55,6 +55,12 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
                 db.execSQL("ALTER TABLE downloads ADD COLUMN directory TEXT NOT NULL DEFAULT ''")
                 db.execSQL("CREATE TABLE IF NOT EXISTS download_works (`key` TEXT NOT NULL PRIMARY KEY, folder TEXT NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL, cover TEXT)")
             }
+        }, object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE downloads ADD COLUMN workOrder INTEGER")
+                db.execSQL("ALTER TABLE downloads ADD COLUMN archiveId TEXT")
+                db.execSQL("ALTER TABLE downloads ADD COLUMN archiveName TEXT")
+            }
         }).build()
     val dao = db.dao()
     val publicClient by lazy { publicClient ?: siteClient() }
@@ -93,6 +99,15 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
     val deleteArchiveAfterExtract = context.preferences.data.map { it[deleteArchiveKey] ?: false }.distinctUntilChanged()
     suspend fun setDeleteArchiveAfterExtract(value: Boolean) {
         context.preferences.edit { it[deleteArchiveKey] = value }
+    }
+    private val downloadWorkOrderKey = stringPreferencesKey("download_work_order")
+    val downloadWorkOrder: Flow<List<String>> = context.preferences.data.map { preferences ->
+        preferences[downloadWorkOrderKey]?.let { raw ->
+            runCatching { wireJson.decodeFromString<List<String>>(raw) }.getOrNull()
+        }.orEmpty()
+    }.distinctUntilChanged()
+    suspend fun setDownloadWorkOrder(keys: List<String>) {
+        context.preferences.edit { it[downloadWorkOrderKey] = wireJson.encodeToString(keys) }
     }
     val compactFeed: Flow<Boolean> = context.preferences.data.map { it[compactFeedKey] ?: false }.distinctUntilChanged()
     suspend fun setCompactFeed(value: Boolean) {
@@ -241,14 +256,18 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
     }
     fun feed(): Flow<List<Post>> = account.flatMapLatest { dao.watchPosts("${it.owner}:feed").map { rows -> rows.map { wireJson.decodeFromString<Post>(it.payload) }.sortedByDescending { it.feedTimestamp } } }.flowOn(Dispatchers.Default)
     suspend fun cachedPosts(scope: String): List<Post> = withContext(Dispatchers.Default) { dao.posts(scope).map { wireJson.decodeFromString<Post>(it.payload) } }
-    suspend fun cachedDownloadArtwork(key: String): RemoteFile? {
+    private suspend fun cachedDownloadPosts(key: String): List<Post> {
         val parts = key.split(':', limit = 3)
-        if (parts.size != 3) return null
+        if (parts.size != 3) return emptyList()
         val scopes = listOf("post:$key", "public:author:${parts[0]}:${parts[1]}", "public:home:popular")
-        return dao.cachedPostPayloads(key, scopes).asSequence().mapNotNull { payload ->
-            runCatching { wireJson.decodeFromString<Post>(payload).cover }.getOrNull()
-        }.firstOrNull()
+        return dao.cachedPostPayloads(key, scopes).mapNotNull { payload ->
+            runCatching { wireJson.decodeFromString<Post>(payload) }.getOrNull()
+        }
     }
+
+    suspend fun cachedDownloadArtwork(key: String): RemoteFile? = cachedDownloadPosts(key).firstNotNullOfOrNull(Post::cover)
+
+    suspend fun cachedDownloadFiles(key: String): List<RemoteFile> = cachedDownloadPosts(key).maxByOrNull { it.files.size }?.files.orEmpty()
 
     suspend fun downloadedArtwork(key: String): RemoteFile? = dao.metadata(downloadArtworkKey(key))?.let {
         runCatching { wireJson.decodeFromString<RemoteFile>(it) }.getOrNull()

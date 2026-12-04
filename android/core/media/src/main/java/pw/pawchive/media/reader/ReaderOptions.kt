@@ -97,6 +97,7 @@ fun ReaderOptionsSheet(
     optionsState: Settings,
     onOptionsChange: ((Settings) -> Settings) -> Unit,
     onDismiss: () -> Unit,
+    inlineInfo: (@Composable () -> Unit)? = null,
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -109,7 +110,9 @@ fun ReaderOptionsSheet(
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
         ) {
-            Row(
+            if (inlineInfo != null) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) { inlineInfo() }
+            } else Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 8.dp, vertical = 8.dp),

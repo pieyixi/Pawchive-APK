@@ -27,7 +27,7 @@ private const val MaxArchiveBytes = 32L * 1024 * 1024 * 1024
 data class ArchiveExtractionResult(val written: Int, val restoring: Boolean)
 
 @Serializable
-private data class ArchiveOutput(val entryName: String, val name: String, val id: String, val destination: String)
+internal data class ArchiveOutput(val entryName: String, val name: String, val id: String, val destination: String)
 
 internal data class ArchiveMember(
     val name: String, val size: Long, val crc: Long?, val solid: Boolean,
@@ -157,7 +157,8 @@ internal suspend fun extractWorkArchive(
                             val size = bytes - startBytes
                             val id = item.previous?.id ?: UUID.randomUUID().toString()
                             outputs += DownloadRow(id, name, "", uri.toString(), "complete",
-                                size, size, postKey = work.key, directory = item.directory)
+                                size, size, postKey = work.key, directory = item.directory,
+                                archiveId = archiveRow.id, archiveName = archiveRow.name)
                             manifest += ArchiveOutput(member.name, name, id, uri.toString())
                         }
                     }

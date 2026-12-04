@@ -42,6 +42,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridScope
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -75,6 +77,37 @@ private const val PAGE_GRID_COLUMNS = 3
 private val PageThumbnailRatio = 3f / 4f
 private val PageGridSpacing = 8.dp
 
+@Composable
+fun ReaderThumbnailGrid(
+    state: LazyGridState,
+    modifier: Modifier = Modifier,
+    contentPadding: PaddingValues = PaddingValues(PageGridSpacing),
+    content: LazyGridScope.() -> Unit,
+) {
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(PAGE_GRID_COLUMNS),
+        modifier = modifier,
+        state = state,
+        contentPadding = contentPadding,
+        horizontalArrangement = Arrangement.spacedBy(PageGridSpacing),
+        verticalArrangement = Arrangement.spacedBy(PageGridSpacing),
+        content = content,
+    )
+}
+
+@Composable
+fun ReaderThumbnail(uri: Uri?, interaction: Modifier, overlay: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = {}) {
+    Box(
+        Modifier.aspectRatio(PageThumbnailRatio).clip(MaterialTheme.shapes.small)
+            .background(MaterialTheme.colorScheme.surfaceVariant).then(interaction)
+    ) {
+        if (uri != null) {
+            AsyncImage(model = uri, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        }
+        overlay()
+    }
+}
+
 /**
  * Every page of the gallery as a thumbnail, for reading on from one of them.
  *
@@ -106,8 +139,7 @@ fun ReaderPageGridSheet(
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = selectedPages != null)) {
         Column {
         Box(Modifier.weight(1f, fill = false)) {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(PAGE_GRID_COLUMNS),
+            ReaderThumbnailGrid(
                 modifier = Modifier.testTag("reader_page_grid"),
                 state = gridState,
                 // The grid scrolls under the navigation bar rather than stopping
@@ -118,8 +150,6 @@ fun ReaderPageGridSheet(
                     end = PageGridSpacing + navigationBars.calculateEndPadding(layoutDirection),
                     bottom = PageGridSpacing + navigationBars.calculateBottomPadding(),
                 ),
-                horizontalArrangement = Arrangement.spacedBy(PageGridSpacing),
-                verticalArrangement = Arrangement.spacedBy(PageGridSpacing),
             ) {
                 items(pageCount) { index ->
                     PageThumbnail(
@@ -180,24 +210,11 @@ private fun PageThumbnail(
 
     val shape = MaterialTheme.shapes.small
 
-    Box(
-        Modifier
-            .aspectRatio(PageThumbnailRatio)
-            .clip(shape)
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .then(if (selected == null) Modifier.clickable(onClick = onClick)
+    ReaderThumbnail(
+        uri, if (selected == null) Modifier.clickable(onClick = onClick)
                 else Modifier.toggleable(selected, role = Role.Checkbox) { onClick() }
-                    .semantics { contentDescription = "第 ${page} 张" })
+                    .semantics { contentDescription = "第 ${page} 张" }
     ) {
-        uri?.let {
-            AsyncImage(
-                model = it,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-
         if (current && selected == null)
             Box(
                 Modifier

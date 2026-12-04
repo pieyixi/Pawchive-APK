@@ -29,6 +29,9 @@ import java.security.MessageDigest
 import java.util.UUID
 
 internal val workDownloadMutex = Mutex()
+internal const val WorkDownloadFolder = "Pawchive"
+internal fun publicWorkDirectory(): File =
+    File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), WorkDownloadFolder)
 private val invalidName = Regex("[<>:\"/\\\\|?*\\p{Cntrl}]")
 private val reservedName = Regex("(?i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$")
 
@@ -81,9 +84,8 @@ internal fun pruneEmptyWorkDirectories(root: File, directory: String) {
 
 internal class PublicWorkFiles(private val context: Context, private val privateDirectory: File? = null) {
     private val resolver get() = context.contentResolver
-    private val root get() = "${Environment.DIRECTORY_DOWNLOADS}/Pawchive"
-    private val directoryRoot get() = privateDirectory
-        ?: File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Pawchive")
+    private val root get() = "${Environment.DIRECTORY_DOWNLOADS}/$WorkDownloadFolder"
+    private val directoryRoot get() = privateDirectory ?: publicWorkDirectory()
 
     fun create(directory: String, name: String): Pair<Uri, String> {
         if (privateDirectory == null && Build.VERSION.SDK_INT >= 29) {

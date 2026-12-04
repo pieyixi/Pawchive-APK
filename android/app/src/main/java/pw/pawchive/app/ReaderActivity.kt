@@ -4,7 +4,6 @@ import android.content.*
 import android.os.*
 import android.net.Uri
 import android.view.KeyEvent
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.*
@@ -12,13 +11,16 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import pw.pawchive.data.*
+import pw.pawchive.download.downloadedWorkFiles
 import pw.pawchive.media.reader.*
 
 /** Hitomi-style full-screen reader window; parent navigation/insets remain intact. */
@@ -51,7 +53,8 @@ class ReaderActivity : ComponentActivity() {
             val appearance by repository.appearance.state.collectAsStateWithLifecycle()
             val settings by repository.readerSettings.collectAsStateWithLifecycle<ReaderSettings?>(null)
             var post by remember { mutableStateOf<Post?>(null) }
-            var localPages by remember { mutableStateOf(emptyList<Uri>()) }
+            var localRows by remember { mutableStateOf(emptyList<DownloadRow>()) }
+            val localPages = remember(localRows) { localRows.map { Uri.parse(it.destination) } }
             var localStart by remember { mutableIntStateOf(0) }
             var error by remember { mutableStateOf<String?>(null) }
             LaunchedEffect(service, user, postId, downloadId) {
@@ -60,12 +63,11 @@ class ReaderActivity : ComponentActivity() {
                         post = repository.cachedPosts("post:$service:$user:$postId").firstOrNull() ?: repository.post(service, user, postId)
                     } else {
                         val selected = repository.dao.download(downloadId) ?: error("下载记录不存在")
-                        val rows = sortDownloadedFiles(repository.dao.downloads().first().filter {
-                            (if (selected.postKey == null) it.id == selected.id else it.postKey == selected.postKey) &&
-                                it.status == "complete" && downloadKind(it) == DownloadKind.IMAGE
-                        })
+                        val rows = selected.postKey?.let { key ->
+                            downloadedWorkFiles(repository, key).first().images.flatMap { it.rows }.filter { it.status == "complete" }
+                        } ?: listOf(selected)
                         localStart = rows.indexOfFirst { it.id == selected.id }.coerceAtLeast(0)
-                        localPages = rows.map { Uri.parse(it.destination) }
+                        localRows = rows
                         val title = selected.postKey?.let { repository.dao.downloadWork(it)?.title } ?: selected.name
                         post = Post(selected.id, "", "", title, attachments = rows.map { RemoteFile(it.name, "/${it.id}") })
                     }
@@ -78,26 +80,34 @@ class ReaderActivity : ComponentActivity() {
                 appearanceWindow.apply(dark, loaded.dark)
             }
             PawTheme(dark) {
-                val download = rememberWorkDownload(container.downloads) { message -> Toast.makeText(this, message, Toast.LENGTH_SHORT).show() }
+                val notices = remember { MutableSharedFlow<String>(extraBufferCapacity = 8) }
+                val download = rememberWorkDownload(container.downloads) { notices.tryEmit(it) }
                 val ready = post
-                if (ready != null && settings != null && ready.images.isNotEmpty()) {
-                    val initialSettings = remember { settings!! }
-                    CompositionLocalProvider(LocalVolumePageTurn provides volume) {
-                        ReaderScreen(ready.title, remember(ready) { ready.images }, if (downloadId == null) initialPage else localStart, initialSettings,
-                            onSettingsChange = { value -> lifecycleScope.launch { repository.setReaderSettings(value) } },
-                            onProgress = { page ->
-                                if (downloadId == null) lifecycleScope.launch(Dispatchers.IO) {
-                                    repository.dao.metadata(Metadata("reader:$service:$user:$postId", page.toString()))
-                                }
-                            },
-                            onBack = { finish() }, onDownload = { files, original -> download(ready, files, original, null) },
-                            timerDialog = { initial, onConfirm, onDismiss ->
-                                ReaderTimerDialog("自动翻页间隔（秒）", 1..60, initial, onConfirm, onDismiss)
-                            }, localPages = localPages)
-                    }
-                } else if (error != null) Page("图片阅读", { finish() }) { StatusContent(false, error) }
-                else if (ready != null && ready.images.isEmpty()) Page("图片阅读", { finish() }) { StatusContent(false, "没有图片") }
-                else Box(Modifier.fillMaxSize().background(androidx.compose.material3.MaterialTheme.colorScheme.background).safeDrawingPadding()) { StatusContent(true) }
+                Box(Modifier.fillMaxSize()) {
+                    if (ready != null && settings != null && ready.images.isNotEmpty()) {
+                        val initialSettings = remember { settings!! }
+                        CompositionLocalProvider(LocalVolumePageTurn provides volume) {
+                            ReaderScreen(ready.title, remember(ready) { ready.images }, if (downloadId == null) initialPage else localStart, initialSettings,
+                                onSettingsChange = { value -> lifecycleScope.launch { repository.setReaderSettings(value) } },
+                                onProgress = { page ->
+                                    if (downloadId == null) lifecycleScope.launch(Dispatchers.IO) {
+                                        repository.dao.metadata(Metadata("reader:$service:$user:$postId", page.toString()))
+                                    }
+                                },
+                                onBack = { finish() }, onDownload = { files, original -> download(ready, files, original, null) },
+                                timerDialog = { initial, onConfirm, onDismiss ->
+                                    ReaderTimerDialog("自动翻页间隔（秒）", 1..60, initial, onConfirm, onDismiss)
+                                },
+                                localPages = localPages,
+                                pageInfo = if (downloadId == null) null else { page ->
+                                    localRows.getOrNull(page)?.let { DownloadFileInformation(it, compact = true) }
+                                })
+                        }
+                    } else if (error != null) Page("图片阅读", { finish() }) { StatusContent(false, error) }
+                    else if (ready != null && ready.images.isEmpty()) Page("图片阅读", { finish() }) { StatusContent(false, "没有图片") }
+                    else Box(Modifier.fillMaxSize().background(androidx.compose.material3.MaterialTheme.colorScheme.background).safeDrawingPadding()) { StatusContent(true) }
+                    PawNoticeHost(notices, Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
+                }
             }
         }
     }

@@ -29,6 +29,8 @@ class AppViewModel(val repo: PawRepository) : ViewModel() {
     val feed = repo.feed().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val transfers = repo.dao.downloads().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val downloadWorks = repo.dao.downloadWorks().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val downloadWorkOrder = repo.downloadWorkOrder.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    fun reorderDownloadWorks(keys: List<String>) = action { repo.setDownloadWorkOrder(keys) }
     val deleteArchiveAfterExtract = repo.deleteArchiveAfterExtract.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
     val messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val hideMediaLessWorks = repo.hideMediaLessWorks.stateIn(viewModelScope, SharingStarted.Eagerly, false)

@@ -54,6 +54,7 @@ class DownloadCoordinator internal constructor(
     suspend fun enqueueWork(post: Post, files: List<RemoteFile>, original: Boolean = true, coverHint: RemoteFile? = null): Int = withContext(Dispatchers.IO) {
         val author = repository.dao.creatorsByKey(listOf(post.authorKey)).firstOrNull()?.name?.ifBlank { post.user } ?: post.user
         val artwork = coverHint ?: post.cover ?: repository.cachedDownloadArtwork(post.key)
+        val workOrder = post.files.withIndex().associate { (index, file) -> file.path to index }
         workDownloadMutex.withLock {
             val dao = repository.dao
             val work = dao.downloadWork(post.key) ?: run {
@@ -84,7 +85,8 @@ class DownloadCoordinator internal constructor(
                 val rawName = file.name.ifBlank { file.path.substringAfterLast('/') }
                 val name = if (preview) rawName.substringBeforeLast('.', rawName) + "（预览）." + file.extension else rawName
                 val (uri, storedName) = storage.create(work.folder, cleanDownloadName(name, "文件"))
-                val row = DownloadRow(UUID.randomUUID().toString(), storedName, url, uri.toString(), postKey = work.key)
+                val row = DownloadRow(UUID.randomUUID().toString(), storedName, url, uri.toString(),
+                    postKey = work.key, workOrder = workOrder[file.path])
                 try { dao.download(row) } catch (error: Exception) {
                     runCatching { storage.delete(uri, work.folder) }
                     throw error

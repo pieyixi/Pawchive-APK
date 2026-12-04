@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.graphics.BitmapFactory
+import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.webkit.MimeTypeMap
@@ -13,33 +14,54 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import pw.pawchive.data.*
-import pw.pawchive.download.DownloadCoordinator
+import pw.pawchive.download.*
+import pw.pawchive.media.reader.ReaderThumbnail
+import pw.pawchive.media.reader.ReaderThumbnailGrid
 
 class DownloadFileProvider : FileProvider()
 
@@ -60,7 +82,7 @@ internal fun rememberWorkDownload(coordinator: DownloadCoordinator, message: (St
             scope.launch {
                 try {
                     val count = coordinator.enqueueWork(post, files, original, coverHint)
-                    report(if (count == 0) "所选文件已下载或正在下载" else "已加入 $count 个下载任务")
+                    report(if (count == 0) DownloadAlreadyQueued else "已加入 $count 个下载任务")
                     if (count > 0 && Build.VERSION.SDK_INT >= 33 &&
                         context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                         notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -79,29 +101,6 @@ internal fun rememberWorkDownload(coordinator: DownloadCoordinator, message: (St
     }
 }
 
-internal enum class DownloadKind(val label: String) {
-    IMAGE("图片"), VIDEO("视频"), ARCHIVE("压缩包"), OTHER("其他文件")
-}
-
-internal fun downloadKind(row: DownloadRow): DownloadKind {
-    val file = RemoteFile(name = row.name)
-    return when {
-        file.isImage -> DownloadKind.IMAGE
-        file.isVideo -> DownloadKind.VIDEO
-        file.extension in setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz") -> DownloadKind.ARCHIVE
-        else -> DownloadKind.OTHER
-    }
-}
-
-private val filenameNumbers = Regex("[0-9]+")
-private fun naturalName(value: String): String = filenameNumbers.replace(value.lowercase()) {
-    val number = it.value.trimStart('0')
-    number.length.toString().padStart(8, '0') + number
-}
-
-internal fun sortDownloadedFiles(rows: List<DownloadRow>): List<DownloadRow> =
-    rows.sortedWith(compareBy({ naturalName(it.directory) }, { naturalName(it.name) }, { it.id }))
-
 private class DownloadSelection(
     val query: String,
     val checked: Set<String>?,
@@ -114,6 +113,7 @@ private fun DownloadManagePage(
     back: () -> Unit,
     keys: (String) -> Set<String>,
     onDelete: (Set<String>, () -> Unit) -> Unit,
+    showToolbarDivider: Boolean = true,
     content: @Composable ColumnScope.(DownloadSelection) -> Unit,
 ) {
     var searching by rememberSaveable { mutableStateOf(false) }
@@ -122,7 +122,7 @@ private fun DownloadManagePage(
     var selected by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     var confirm by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     var busy by remember { mutableStateOf(false) }
-    val visible = keys(query)
+    val visible = if (managing) remember(query, keys) { keys(query) } else emptySet()
     val checked = selected.toSet()
     fun leave() {
         when {
@@ -139,7 +139,7 @@ private fun DownloadManagePage(
             }
             BulkManageButton { managing = true }
         }
-    }) {
+    }, showToolbarDivider = showToolbarDivider) {
         if (searching && !managing) {
             ListSearchField(query, { query = it }, "搜索下载", "downloads_search_input")
         }
@@ -176,16 +176,29 @@ private val searchWhitespace = Regex("""\s+""")
 private fun matchesDownload(query: String, vararg fields: String): Boolean =
     query.trim().split(searchWhitespace).all { term -> fields.any { it.contains(term, ignoreCase = true) } }
 
+internal fun orderDownloadedWorkKeys(newestFirst: List<String>, savedOrder: List<String>): List<String> {
+    val current = newestFirst.toSet()
+    val saved = savedOrder.distinct().filter { it in current }
+    val ranked = saved.toSet()
+    return newestFirst.filterNot { it in ranked } + saved
+}
+
 @Composable
 fun TransferScreen(
     app: AppViewModel, coordinator: DownloadCoordinator, openWork: (String) -> Unit = {},
+    openPost: (Post) -> Unit = {},
     openVideo: (String) -> Unit = {}, back: () -> Unit,
 ) {
     val transfers by app.transfers.collectAsStateWithLifecycle()
     val works by app.downloadWorks.collectAsStateWithLifecycle()
+    val savedOrder by app.downloadWorkOrder.collectAsStateWithLifecycle()
     val grouped = remember(transfers) { transfers.filter { it.status != "extracted" && it.postKey != null }.groupBy { it.postKey } }
-    val entries = remember(works, grouped) {
-        works.filter { it.key in grouped }.sortedByDescending { grouped[it.key]?.firstOrNull()?.created ?: 0L }
+    val latest = remember(works, grouped) {
+        works.asSequence().filter { it.key in grouped }.sortedByDescending { grouped[it.key]?.firstOrNull()?.created ?: 0L }.toList()
+    }
+    val entries = remember(latest, savedOrder) {
+        val byKey = latest.associateBy { it.key }
+        orderDownloadedWorkKeys(latest.map { it.key }, savedOrder).mapNotNull(byKey::get)
     }
     val legacy = remember(transfers) { transfers.filter { it.postKey == null } }
     var clear by rememberSaveable { mutableStateOf(false) }
@@ -205,40 +218,55 @@ fun TransferScreen(
     }) { state ->
         val listed = remember(entries, grouped, state.query) { filtered(state.query) }
         val old = remember(legacy, state.query) { legacy.filter { matchesDownload(state.query, it.name) } }
-        LazyColumn(Modifier.weight(1f)) {
-            if (old.isEmpty() && listed.isEmpty()) item { StatusContent(false, if (state.query.isBlank()) "暂无下载任务" else "没有匹配的下载") }
-            items(listed, key = { it.key }) { work ->
-                val rows = grouped[work.key].orEmpty()
-                val cover by produceState<java.io.File?>(null, work, rows.any { it.status == "complete" }) {
-                    value = withContext(Dispatchers.IO) { coordinator.coverFor(work) }
-                    coordinator.recoverCover(work)?.let { value = it }
-                }
-                SideWorkCard(Post(id = work.key, user = work.author, service = "", title = work.title), work.author,
-                    onClick = { if (state.checked == null) openWork(work.key) else state.toggle(work.key) },
-                    selected = state.checked?.contains(work.key), localCover = cover,
-                    onLongPress = { state.toggle(work.key) },
-                    endByline = "${rows.count { it.status == "complete" }} 个文件",
-                    endBylinePadding = 24.dp,
-                ) {
-                    Box(Modifier.width(34.dp), contentAlignment = Alignment.Center) {
-                        if (state.checked == null) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(18.dp),
-                            tint = MaterialTheme.colorScheme.outline)
-                    }
-                }
-            }
-            if (old.isNotEmpty()) {
-                item {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("早期下载", Modifier.weight(1f))
-                        if (state.checked == null && old.any { it.status !in setOf("queued", "running") }) {
-                            TextButton(onClick = { clear = true }) { Text("清除已结束记录") }
+        val byKey = remember(listed) { listed.associateBy { it.key } }
+        val keys = remember(listed) { listed.map { it.key } }
+        ReorderableWorkList(
+            keys, state.checked != null && state.query.isBlank() && keys.size > 1, Modifier.weight(1f),
+            "download_work_list", "download_drag_handle",
+            emptyMessage = if (old.isNotEmpty()) null else if (state.query.isBlank()) "暂无下载任务" else "没有匹配的下载",
+            afterWorks = {
+                if (old.isNotEmpty()) {
+                    item {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("早期下载", Modifier.weight(1f))
+                            if (state.checked == null && old.any { it.status !in setOf("queued", "running") }) {
+                                TextButton(onClick = { clear = true }) { Text("清除已结束记录") }
+                            }
                         }
                     }
+                    items(old, key = { it.id }) { row ->
+                        val key = "file:${row.id}"
+                        TransferFileRow(row, app, coordinator, openVideo = openVideo, checked = state.checked?.contains(key),
+                            toggle = { state.toggle(key) })
+                    }
                 }
-                items(old, key = { it.id }) { row ->
-                    val key = "file:${row.id}"
-                    TransferFileRow(row, app, coordinator, openVideo = openVideo, checked = state.checked?.contains(key),
-                        toggle = { state.toggle(key) })
+            },
+            onOrder = app::reorderDownloadWorks,
+        ) { key, handle ->
+            val work = byKey[key] ?: return@ReorderableWorkList
+            val rows = grouped[work.key].orEmpty()
+            val cover by produceState<java.io.File?>(null, work, rows.any { it.status == "complete" }) {
+                value = withContext(Dispatchers.IO) { coordinator.coverFor(work) }
+                coordinator.recoverCover(work)?.let { value = it }
+            }
+            val post = remember(work.key, work.title) {
+                val parts = work.key.split(':', limit = 3)
+                if (parts.size == 3 && parts.all(String::isNotBlank)) {
+                    Post(id = parts[2], user = parts[1], service = parts[0], title = work.title)
+                } else null
+            }
+            SideWorkCard(post ?: Post(id = work.key, user = work.author, service = "", title = work.title), work.author,
+                onClick = { if (state.checked == null) openWork(work.key) else state.toggle(work.key) },
+                selected = state.checked?.contains(work.key), localCover = cover,
+                onLongPress = { state.toggle(work.key) },
+                endByline = "${rows.count { it.status == "complete" }} 个文件",
+                endBylinePadding = 24.dp,
+                onCoverClick = post?.let { { openPost(it) } },
+            ) {
+                if (handle != null) handle()
+                else Box(Modifier.width(34.dp), contentAlignment = Alignment.Center) {
+                    if (state.checked == null) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.outline)
                 }
             }
         }
@@ -260,7 +288,7 @@ private fun fileSections(rows: List<DownloadRow>, collapsed: Set<String>): List<
     fun addChildren(directory: String, nested: List<DownloadRow>, level: Int) {
         val folders = nested.filter { it.directory != directory }
             .groupBy { it.directory.removePrefix(if (directory.isEmpty()) "" else "$directory/").substringBefore('/') }
-        for ((name, files) in folders.entries.sortedBy { naturalName(it.key) }) {
+        for ((name, files) in folders.entries.sortedBy { naturalDownloadName(it.key) }) {
             val path = if (directory.isEmpty()) name else "$directory/$name"
             add(FileSection(path, name, level, emptyList()))
             if (path !in collapsed) addChildren(path, files, level + 1)
@@ -276,56 +304,96 @@ internal fun DownloadedWorkScreen(
     key: String, app: AppViewModel, coordinator: DownloadCoordinator, openVideo: (String) -> Unit, back: () -> Unit,
 ) {
     val works by app.downloadWorks.collectAsStateWithLifecycle()
-    val transfers by app.transfers.collectAsStateWithLifecycle()
     val deleteArchive by app.deleteArchiveAfterExtract.collectAsStateWithLifecycle()
     val work = works.firstOrNull { it.key == key }
+    val source = remember(app.repo, key) { downloadedWorkFiles(app.repo, key) }
+    val contents by source.collectAsStateWithLifecycle(initialValue = null)
     var collapsed by rememberSaveable(key) { mutableStateOf(arrayListOf<String>()) }
     var extracting by remember(key) { mutableStateOf<String?>(null) }
-    val rows = remember(transfers, key) { sortDownloadedFiles(transfers.filter { it.postKey == key && it.status != "extracted" }) }
-    DownloadManagePage(work?.title ?: "已下载文件", back,
-        keys = { query -> rows.filter { matchesDownload(query, it.name, it.directory) }.mapTo(mutableSetOf()) { it.id } },
-        onDelete = { ids, done -> deleteDownloadSelection(app, coordinator, ids, done) }) { state ->
-        val groups = remember(rows, state.query) { rows.filter { matchesDownload(state.query, it.name, it.directory) }.groupBy(::downloadKind) }
-        LazyColumn(Modifier.weight(1f)) {
-            if (groups.isEmpty()) item { StatusContent(false, if (state.query.isBlank()) "暂无文件" else "没有匹配的文件") }
-            for (kind in DownloadKind.entries) {
-                val files = groups[kind] ?: continue
-                val sectionId = kind.name + ":"
-                item(key = kind.name) {
-                    Text(kind.label, Modifier.fillMaxWidth().padding(start = 12.dp, top = 14.dp, bottom = 8.dp),
-                        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                val sections = fileSections(files, collapsed.filter { it.startsWith(sectionId) }.mapTo(mutableSetOf()) { it.removePrefix(sectionId) })
-                sections.forEach { section ->
-                    if (section.name.isNotEmpty()) item(key = "$sectionId${section.path}") {
-                        val folder = sectionId + section.path
-                        Row(Modifier.fillMaxWidth().clickable {
-                            collapsed = ArrayList(if (folder in collapsed) collapsed - folder else collapsed + folder)
-                        }.padding(start = 12.dp + 10.dp * section.level.coerceAtMost(6), end = 12.dp, top = 12.dp, bottom = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Text(if (folder in collapsed) "▸  ${section.name}" else "▾  ${section.name}")
+
+    val ready = contents
+    DownloadManagePage(work?.title ?: "已下载文件", back, keys = { query ->
+        ready?.search(query)?.let { filtered ->
+            (filtered.images.flatMap { it.rows } + filtered.videos.flatMap { it.rows } + filtered.files)
+                .mapTo(mutableSetOf()) { it.id }
+        }.orEmpty()
+    }, onDelete = { ids, done -> deleteDownloadSelection(app, coordinator, ids, done) }, showToolbarDivider = false) { state ->
+        if (ready == null) {
+            Box(Modifier.weight(1f)) { StatusContent(true) }
+        } else {
+            val filtered = remember(ready, state.query) { ready.search(state.query) }
+            val pager = rememberPagerState(
+                initialPage = if (ready.images.isNotEmpty()) 0 else if (ready.videos.isNotEmpty()) 1 else if (ready.files.isNotEmpty()) 2 else 0,
+                pageCount = { 3 },
+            )
+            val imagesState = rememberLazyGridState()
+            val videosState = rememberLazyListState()
+            val filesState = rememberLazyListState()
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                PagerTabStrip(listOf("图片", "视频", "文件"), pager, tabWidth = maxWidth / 3)
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            HorizontalPager(pager, Modifier.fillMaxWidth().weight(1f).testTag("downloaded_work_pager"), key = { it }) { page ->
+                val empty = if (state.query.isBlank()) listOf("暂无图片", "暂无视频", "暂无文件")[page] else "没有匹配的下载"
+                when (page) {
+                    0 -> DownloadedImages(filtered.images, imagesState, state, empty) { row ->
+                        TransferFileRow(row, app, coordinator, checked = state.checked?.contains(row.id), toggle = { state.toggle(row.id) })
+                    }
+                    1 -> LazyColumn(Modifier.fillMaxSize(), state = videosState) {
+                        if (filtered.videos.isEmpty()) item { StatusContent(false, empty) }
+                        for ((index, group) in filtered.videos.withIndex()) {
+                            val title = group.label ?: "直接下载".takeIf { filtered.videos.size > 1 }
+                            if (title != null) item(key = "source:${group.key}") {
+                                DownloadSourceHeading(title, index > 0, "${group.rows.size} 个")
+                            }
+                            items(group.rows, key = { it.id }) { row ->
+                                TransferFileRow(row, app, coordinator, openVideo = openVideo, inlineVideo = true,
+                                    checked = state.checked?.contains(row.id), toggle = { state.toggle(row.id) })
+                            }
                         }
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    } else items(section.rows, key = { it.id }) { row ->
-                        val extractable = row.name.substringAfterLast('.', "").lowercase() in setOf("zip", "rar")
-                        TransferFileRow(row, app, coordinator, depth = section.level, openVideo = openVideo,
-                            checked = state.checked?.contains(row.id), toggle = { state.toggle(row.id) },
-                            extract = if (extractable) { {
-                                if (extracting == null) {
-                                    extracting = row.id
-                                    app.action {
-                                        try {
-                                            val result = coordinator.extractArchive(row, deleteArchive)
-                                            app.messages.emit(when {
-                                                result.written == 0 -> "这个压缩包已解压"
-                                                result.restoring -> "已补回 ${result.written} 个文件"
-                                                else -> "已解压到作品目录"
-                                            })
-                                        } finally { extracting = null }
+                    }
+                    else -> LazyColumn(Modifier.fillMaxSize(), state = filesState) {
+                        if (filtered.files.isEmpty()) item { StatusContent(false, empty) }
+                        val groups = filtered.files.groupBy(::downloadKind)
+                        for ((index, kind) in listOf(DownloadKind.ARCHIVE, DownloadKind.OTHER).withIndex()) {
+                            val files = groups[kind] ?: continue
+                            val prefix = "${kind.name}:"
+                            item(key = prefix) { DownloadSourceHeading(kind.label, index > 0 && DownloadKind.ARCHIVE in groups) }
+                            val hidden = collapsed.filter { it.startsWith(prefix) }.mapTo(mutableSetOf()) { it.removePrefix(prefix) }
+                            for (section in fileSections(files, hidden)) {
+                                if (section.name.isNotEmpty()) item(key = prefix + section.path) {
+                                    val folder = prefix + section.path
+                                    Row(Modifier.fillMaxWidth().clickable {
+                                        collapsed = ArrayList(if (folder in collapsed) collapsed - folder else collapsed + folder)
+                                    }.padding(start = 12.dp + 10.dp * section.level.coerceAtMost(6), end = 12.dp)
+                                        .heightIn(min = 48.dp),
+                                        verticalAlignment = Alignment.CenterVertically) {
+                                        Text(if (folder in collapsed) "▸  ${section.name}" else "▾  ${section.name}")
                                     }
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                } else items(section.rows, key = { it.id }) { row ->
+                                    val extractable = row.name.substringAfterLast('.', "").lowercase() in setOf("zip", "rar")
+                                    TransferFileRow(row, app, coordinator, depth = section.level,
+                                        archiveExtracted = row.id in ready.extractedArchiveIds,
+                                        checked = state.checked?.contains(row.id), toggle = { state.toggle(row.id) },
+                                        extract = if (extractable) { {
+                                            if (extracting == null) {
+                                                extracting = row.id
+                                                app.action {
+                                                    try {
+                                                        val result = coordinator.extractArchive(row, deleteArchive)
+                                                        app.messages.emit(when {
+                                                            result.written == 0 -> ArchiveAlreadyExtracted
+                                                            result.restoring -> "已补回 ${result.written} 个文件"
+                                                            else -> ArchiveExtractionComplete
+                                                        })
+                                                    } finally { extracting = null }
+                                                }
+                                            }
+                                        } } else null, extracting = extracting == row.id)
                                 }
-                            } } else null,
-                            extracting = extracting == row.id)
+                            }
+                        }
                     }
                 }
             }
@@ -333,11 +401,71 @@ internal fun DownloadedWorkScreen(
     }
 }
 
+private fun DownloadedWorkFiles.search(query: String): DownloadedWorkFiles {
+    if (query.isBlank()) return this
+    fun filter(groups: List<DownloadMediaGroup>) = groups.mapNotNull { group ->
+        val rows = group.rows.filter { matchesDownload(query, it.name, it.directory, group.label.orEmpty(), it.archiveName.orEmpty()) }
+        group.copy(rows = rows).takeIf { rows.isNotEmpty() }
+    }
+    return copy(images = filter(images), videos = filter(videos), files = files.filter {
+        matchesDownload(query, it.name, it.directory, it.archiveName.orEmpty())
+    })
+}
+
+@Composable
+private fun DownloadSourceHeading(title: String, divider: Boolean, count: String? = null) {
+    Column {
+        if (divider) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(title, modifier = Modifier.weight(1f), fontSize = 13.sp, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (count != null) Text(count, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun DownloadedImages(
+    groups: List<DownloadMediaGroup>, gridState: androidx.compose.foundation.lazy.grid.LazyGridState,
+    state: DownloadSelection, empty: String, transfer: @Composable (DownloadRow) -> Unit,
+) {
+    val context = LocalContext.current
+    ReaderThumbnailGrid(gridState, Modifier.fillMaxSize().testTag("downloaded_images_grid")) {
+        if (groups.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { StatusContent(false, empty) }
+        for ((index, group) in groups.withIndex()) {
+            group.label?.let { label ->
+                item(key = "source:${group.key}", span = { GridItemSpan(maxLineSpan) }) {
+                    DownloadSourceHeading(label, index > 0, "${group.rows.count { it.status == "complete" }} 张")
+                }
+            }
+            items(group.rows.filter { it.status == "complete" }, key = { it.id }) { row ->
+                val checked = state.checked
+                val interaction = if (checked != null) Modifier.toggleable(row.id in checked, role = Role.Checkbox) { state.toggle(row.id) }
+                    else Modifier.combinedClickable(role = Role.Button, onLongClick = { state.toggle(row.id) },
+                        onClick = { context.startActivity(ReaderActivity.downloadedIntent(context, row)) })
+                ReaderThumbnail(Uri.parse(row.destination), interaction.semantics { contentDescription = row.name }) {
+                    if (checked != null) {
+                        Box(Modifier.align(Alignment.TopStart).padding(6.dp)
+                            .background(MaterialTheme.colorScheme.surface, MaterialTheme.shapes.extraSmall)) {
+                            BulkCheckMark(row.id in checked)
+                        }
+                    }
+                }
+            }
+            items(group.rows.filter { it.status != "complete" }, key = { it.id }, span = { GridItemSpan(maxLineSpan) }) { transfer(it) }
+        }
+    }
+}
+
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TransferFileRow(
-    row: DownloadRow, app: AppViewModel, coordinator: DownloadCoordinator, openVideo: (String) -> Unit, depth: Int = 0,
+    row: DownloadRow, app: AppViewModel, coordinator: DownloadCoordinator, openVideo: (String) -> Unit = {}, depth: Int = 0,
     extract: (() -> Unit)? = null, extracting: Boolean = false, checked: Boolean?, toggle: () -> Unit,
+    inlineVideo: Boolean = false, archiveExtracted: Boolean = false,
 ) {
     val context = LocalContext.current
     var showInfo by rememberSaveable(row.id) { mutableStateOf(false) }
@@ -370,10 +498,22 @@ private fun TransferFileRow(
                 BulkCheckMark(checked)
                 Spacer(Modifier.width(8.dp))
             }
+            if (inlineVideo && row.status == "complete") {
+                DownloadVideoCover(row, if (checked == null) ::open else null)
+                Spacer(Modifier.width(10.dp))
+            }
             Column(Modifier.weight(1f)) {
                 Text(row.name, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
                 val status = when (row.status) {
-                    "complete" -> if (row.postKey == null) "已完成" else ""
+                    "complete" -> when {
+                        inlineVideo -> android.text.format.Formatter.formatShortFileSize(context, row.bytes)
+                        kind == DownloadKind.ARCHIVE && row.postKey != null -> {
+                            val size = android.text.format.Formatter.formatShortFileSize(context, row.bytes)
+                            if (archiveExtracted) "$size · 已解压" else size
+                        }
+                        row.postKey == null -> "已完成"
+                        else -> ""
+                    }
                     "running" -> {
                         val downloaded = android.text.format.Formatter.formatShortFileSize(context, row.bytes.coerceAtLeast(0))
                         val total = if (row.total >= 0) android.text.format.Formatter.formatShortFileSize(context, row.total) else "—"
@@ -390,7 +530,7 @@ private fun TransferFileRow(
                     "complete" -> {
                         if (kind == DownloadKind.ARCHIVE) {
                             if (extract != null) TextButton(onClick = extract, enabled = !extracting) { Text(if (extracting) "解压中" else "解压") }
-                        } else TextButton(onClick = ::open) { Text("打开") }
+                        } else if (!inlineVideo) TextButton(onClick = ::open) { Text("打开") }
                     }
                     "running", "queued" -> TextButton(onClick = { app.action { coordinator.cancel(row.id) } }) { Text("取消") }
                     "failed", "paused" -> TextButton(onClick = { app.action { coordinator.schedule(row.id) } }) { Text("重试") }
@@ -404,6 +544,54 @@ private fun TransferFileRow(
     }
     if (showInfo && checked == null) DownloadFileInfoSheet(row) { showInfo = false }
 }
+
+private data class LocalVideoPreview(val frame: Bitmap?, val duration: String?)
+private val localVideoPreviews = android.util.LruCache<String, LocalVideoPreview>(24)
+private val localVideoPreviewGate = Semaphore(2)
+
+@Composable
+private fun DownloadVideoCover(row: DownloadRow, play: (() -> Unit)?) {
+    val context = LocalContext.current
+    val key = "${row.destination}:${row.bytes}"
+    val preview by produceState(localVideoPreviews.get(key), key) {
+        value = withContext(Dispatchers.IO) {
+            localVideoPreviewGate.withPermit {
+                localVideoPreviews.get(key) ?: readVideoPreview(context, Uri.parse(row.destination))
+                    ?.also { localVideoPreviews.put(key, it) }
+            }
+        }
+    }
+    Box(Modifier.width(114.dp).aspectRatio(16f / 9f).clip(MaterialTheme.shapes.extraSmall)
+        .background(MaterialTheme.colorScheme.surfaceVariant)) {
+        preview?.frame?.let { bitmap ->
+            Image(remember(bitmap) { bitmap.asImageBitmap() }, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        }
+        if (play != null) {
+            IconButton(onClick = play, modifier = Modifier.align(Alignment.Center)) {
+                Icon(Icons.Outlined.PlayCircle, "播放 ${row.name}", Modifier.size(28.dp),
+                    tint = if (preview?.frame != null) Color.White else MaterialTheme.colorScheme.onSurface)
+            }
+        }
+        preview?.duration?.let { duration ->
+            Text(duration, Modifier.align(Alignment.BottomEnd).padding(3.dp)
+                .background(Color.Black.copy(alpha = .55f), MaterialTheme.shapes.extraSmall).padding(horizontal = 3.dp),
+                color = Color.White, fontSize = 10.sp)
+        }
+    }
+}
+
+private fun readVideoPreview(context: Context, uri: Uri): LocalVideoPreview? = runCatching {
+    val retriever = MediaMetadataRetriever()
+    try {
+        retriever.setDataSource(context, uri)
+        val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+            ?.toLongOrNull()?.let { secondsString(it / 1000) }
+        val frame = if (Build.VERSION.SDK_INT >= 27) {
+            retriever.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 224, 126)
+        } else uri.path?.let { android.media.ThumbnailUtils.createVideoThumbnail(it, android.provider.MediaStore.Video.Thumbnails.MINI_KIND) }
+        LocalVideoPreview(frame, duration)
+    } finally { retriever.release() }
+}.getOrNull()
 
 private data class DownloadFileInfo(val bytes: Long?, val dimensions: String? = null, val duration: String? = null)
 
@@ -444,25 +632,34 @@ private fun secondsString(seconds: Long): String {
 
 @Composable
 private fun DownloadFileInfoSheet(row: DownloadRow, dismiss: () -> Unit) {
-    val context = LocalContext.current
-    val info by produceState<DownloadFileInfo?>(null, row.id, row.status, row.total) {
-        value = withContext(Dispatchers.IO) { downloadFileInfo(context, row) }
-    }
     ExpandedContentSheet(dismiss) {
         Text(row.name, style = MaterialTheme.typography.titleMedium, modifier = Modifier.fillMaxWidth())
         Spacer(Modifier.height(16.dp))
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        val extension = row.name.substringAfterLast('.', "").uppercase()
-        FileInformationLine("类型", listOf(downloadKind(row).label, extension).filter { it.isNotBlank() }.joinToString(" · "))
-        FileInformationLine("大小", info?.bytes?.let { android.text.format.Formatter.formatFileSize(context, it) } ?: "—")
-        if (downloadKind(row) == DownloadKind.VIDEO) FileInformationLine("时长", info?.duration ?: "—")
-        info?.dimensions?.let { FileInformationLine("分辨率", it) }
+        DownloadFileInformation(row)
     }
 }
 
 @Composable
-private fun FileInformationLine(label: String, value: String) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(16.dp),
+internal fun DownloadFileInformation(row: DownloadRow, compact: Boolean = false) {
+    val context = LocalContext.current
+    val info by produceState<DownloadFileInfo?>(null, row.id, row.status, row.total) {
+        value = withContext(Dispatchers.IO) { downloadFileInfo(context, row) }
+    }
+    val kind = downloadKind(row)
+    val extension = row.name.substringAfterLast('.', "").uppercase()
+    val linePadding = if (compact) 4.dp else 10.dp
+    val bytes = info?.bytes ?: row.bytes.takeIf { row.status == "complete" && it > 0 }
+    FileInformationLine("类型", listOf(kind.label, extension).filter { it.isNotBlank() }.joinToString(" · "), linePadding)
+    FileInformationLine("大小", bytes?.let { android.text.format.Formatter.formatFileSize(context, it) } ?: "—", linePadding)
+    if (kind == DownloadKind.VIDEO) FileInformationLine("时长", info?.duration ?: "—", linePadding)
+    val dimensions = info?.dimensions
+    if (dimensions != null || compact) FileInformationLine("分辨率", dimensions ?: "—", linePadding)
+}
+
+@Composable
+private fun FileInformationLine(label: String, value: String, verticalPadding: Dp) {
+    Row(Modifier.fillMaxWidth().padding(vertical = verticalPadding), horizontalArrangement = Arrangement.spacedBy(16.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text(value, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,

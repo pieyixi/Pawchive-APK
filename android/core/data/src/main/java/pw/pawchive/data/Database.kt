@@ -27,6 +27,9 @@ data class DownloadRow(
     val etag: String? = null, val error: String? = null, val created: Long = System.currentTimeMillis(),
     val postKey: String? = null,
     @ColumnInfo(defaultValue = "''") val directory: String = "",
+    val workOrder: Int? = null,
+    val archiveId: String? = null,
+    val archiveName: String? = null,
 )
 @Entity(tableName = "download_works")
 data class DownloadWork(@PrimaryKey val key: String, val folder: String, val title: String, val author: String, val cover: String?)
@@ -116,6 +119,7 @@ interface PawDao {
     @Query("DELETE FROM downloads WHERE status NOT IN ('queued','running')") suspend fun clearDownloadRecords()
     @Query("SELECT * FROM downloads WHERE id = :id") suspend fun download(id: String): DownloadRow?
     @Query("SELECT * FROM downloads ORDER BY created DESC") fun downloads(): Flow<List<DownloadRow>>
+    @Query("SELECT * FROM downloads WHERE postKey = :key ORDER BY created") fun downloadsForWork(key: String): Flow<List<DownloadRow>>
     @Query("SELECT * FROM downloads WHERE status IN ('queued','running')") suspend fun unfinishedDownloads(): List<DownloadRow>
     @Upsert suspend fun metadata(row: Metadata)
     @Query("SELECT value FROM metadata WHERE `key` = :key") suspend fun metadata(key: String): String?
@@ -123,5 +127,5 @@ interface PawDao {
     @Query("DELETE FROM metadata WHERE `key` = :key") suspend fun removeMetadata(key: String)
 }
 
-@Database(entities = [CreatorRow::class, PostRow::class, SyncMark::class, CollectionRow::class, FavoriteFolderRow::class, DownloadRow::class, DownloadWork::class, Metadata::class], version = 4, exportSchema = true)
+@Database(entities = [CreatorRow::class, PostRow::class, SyncMark::class, CollectionRow::class, FavoriteFolderRow::class, DownloadRow::class, DownloadWork::class, Metadata::class], version = 5, exportSchema = true)
 abstract class PawDatabase : RoomDatabase() { abstract fun dao(): PawDao }

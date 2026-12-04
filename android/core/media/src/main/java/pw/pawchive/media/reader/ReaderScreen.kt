@@ -48,6 +48,7 @@ fun ReaderScreen(title: String, files: List<RemoteFile>, initialPage: Int,
     onProgress: (Int) -> Unit, onBack: () -> Unit, onDownload: (List<RemoteFile>, Boolean) -> Unit,
     timerDialog: @Composable (initial: Int, onConfirm: (Int) -> Unit, onDismiss: () -> Unit) -> Unit,
     localPages: List<android.net.Uri> = emptyList(),
+    pageInfo: (@Composable (page: Int) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val activity = LocalActivity.current
@@ -234,9 +235,14 @@ fun ReaderScreen(title: String, files: List<RemoteFile>, initialPage: Int,
             ReaderQuickAction(if (originalPage == actedPage - 1) "返回预览" else "查看原图", { rememberVectorPainter(Icons.Default.ZoomIn) }) {
                 originalPage = if (originalPage == actedPage - 1) -1 else actedPage - 1; optionsOpen = false
             })
-        val actions = listOf(ReaderAction(if (timerRunning) "停止自动翻页" else "定时翻页", { rememberVectorPainter(Icons.Default.Timer) }) { if (timerRunning) timerRunning = false else timerDialogShown = true })
+        val actions = listOf(ReaderAction(if (timerRunning) "停止自动翻页" else "定时翻页", { rememberVectorPainter(Icons.Default.Timer) }) {
+            if (timerRunning) timerRunning = false else timerDialogShown = true
+        })
         ReaderOptionsSheet(quickActions, actions, optionsState = options,
-            onOptionsChange = { transform -> options = transform(options); onSettingsChange(options) }, onDismiss = { optionsOpen = false })
+            onOptionsChange = { transform -> options = transform(options); onSettingsChange(options) },
+            onDismiss = { optionsOpen = false },
+            inlineInfo = if (pageInfo != null && localPages.isNotEmpty()) { { pageInfo(actedPage - 1) } } else null,
+        )
     }
     if (timerDialogShown) timerDialog(
         timerSeconds,

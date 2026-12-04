@@ -21,8 +21,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.background
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.graphics.Color
 import androidx.navigationevent.NavigationEvent
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -32,7 +30,6 @@ import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDe
 import androidx.navigation3.runtime.*
 import androidx.navigation3.ui.NavDisplay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.serialization.*
 import pw.pawchive.data.*
 import pw.pawchive.media.*
@@ -53,8 +50,6 @@ import pw.pawchive.media.*
 @Serializable data class SettingsSectionKey(val section: String) : NavKey
 @Serializable data object LoginKey : NavKey
 @Serializable data object SettingsKey : NavKey
-
-internal const val AuthorNameCopied = "作者名已复制到剪贴板"
 
 @Composable
 fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, consumeIncoming: () -> Unit = {}) {
@@ -81,21 +76,11 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
             consumeIncoming()
         }
     }
-    val snackbar = remember { SnackbarHostState() }
     val context = LocalContext.current
     val focus = LocalFocusManager.current
     fun open(key: NavKey) { focus.clearFocus(); if (stack.lastOrNull() != key) stack.add(key) }
     fun back() { focus.clearFocus(); if (stack.size > 1) stack.removeLastOrNull() }
     val download = rememberWorkDownload(container.downloads) { app.messages.tryEmit(it) }
-    val accessibility = LocalAccessibilityManager.current
-    LaunchedEffect(app, accessibility) { app.messages.collectLatest { message ->
-        snackbar.currentSnackbarData?.dismiss()
-        val baseDuration = if (message == "已取消屏蔽") 1600L else 4000L
-        val duration = if (message == AuthorNameCopied) 725L else
-            accessibility?.calculateRecommendedTimeoutMillis(baseDuration, containsIcons = false, containsText = true, containsControls = false) ?: baseDuration
-        try { kotlinx.coroutines.withTimeoutOrNull(duration) { snackbar.showSnackbar(message, duration = SnackbarDuration.Indefinite) } }
-        finally { snackbar.currentSnackbarData?.dismiss() }
-    } }
     val holder = rememberSaveableStateHolder()
     val viewModelDecorator = rememberViewModelStoreNavEntryDecorator<NavKey>()
     val latestOpen by rememberUpdatedState<(NavKey) -> Unit>({ open(it) })
@@ -162,6 +147,7 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
                     { latestOpen(PostKey(it.service, it.user, it.id)) })
             }
             entry<TransfersKey> { TransferScreen(app, container.downloads, openWork = { latestOpen(DownloadedWorkKey(it)) },
+                openPost = { latestOpen(PostKey(it.service, it.user, it.id)) },
                 openVideo = { latestOpen(DownloadedVideoKey(it)) }, back = { latestBack() }) }
             entry<DownloadedWorkKey> { key -> DownloadedWorkScreen(key.key, app, container.downloads,
                 openVideo = { latestOpen(DownloadedVideoKey(it)) }, back = { latestBack() }) }
@@ -182,19 +168,7 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
     }
     Surface(Modifier.fillMaxSize()) {
         Scaffold(modifier = Modifier.windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout).union(WindowInsets.waterfall)), contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            snackbarHost = {
-                SnackbarHost(snackbar, modifier = Modifier.imePadding()) { data ->
-                    if (data.visuals.message == AuthorNameCopied) {
-                        Surface(Modifier.padding(bottom = 68.dp), shape = RoundedCornerShape(6.dp),
-                            color = Color.Black.copy(alpha = .64f), contentColor = Color.White) {
-                            Box(Modifier.heightIn(min = 38.dp).padding(horizontal = 14.dp, vertical = 8.dp),
-                                contentAlignment = Alignment.Center) {
-                                Text(data.visuals.message, fontSize = 14.sp, lineHeight = 20.sp)
-                            }
-                        }
-                    } else Snackbar(data)
-                }
-            }) { padding ->
+            snackbarHost = { PawNoticeHost(app.messages, Modifier.imePadding()) }) { padding ->
             holder.SaveableStateProvider(tab) {
                 NavDisplay(backStack = stack, modifier = Modifier.padding(padding)
                     .then(if (stack.size > 1 && stack.lastOrNull() !is WorkSearchKey) Modifier.imePadding() else Modifier)
