@@ -16,7 +16,9 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.selection.selectable
@@ -216,6 +218,7 @@ internal fun LocalActivityEditor(
     var grants by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     var selected by rememberSaveable { mutableStateOf(initial?.creator?.let { wireJson.encodeToString(it) }) }
     val creator = remember(selected) { selected?.let { wireJson.decodeFromString<Creator>(it) } }
+    val mediaGrid = rememberLazyGridState()
     var choosing by rememberSaveable { mutableStateOf(false) }
     var discard by rememberSaveable { mutableStateOf(false) }
     val editor: LocalActivityEditorModel = viewModel(factory = vmFactory { LocalActivityEditorModel() })
@@ -296,48 +299,60 @@ internal fun LocalActivityEditor(
                 } else save()
             }) { Text(if (saving) "保存中…" else if (destination.editing) "保存" else "发布") }
         }) {
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                item {
-                    Box(Modifier.size(76.dp).clip(MaterialTheme.shapes.small).background(MaterialTheme.colorScheme.surfaceVariant)
+            val square = Modifier.fillMaxWidth().aspectRatio(1f)
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3), modifier = Modifier.fillMaxSize(), state = mediaGrid,
+                contentPadding = PaddingValues(14.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(sources, key = { it }, contentType = { "attachment" }) { source ->
+                    val media by produceState(original[source], source) {
+                        if (value == null) value = withContext(Dispatchers.IO) {
+                            val mime = runCatching { resolver.getType(Uri.parse(source)) }.getOrNull().orEmpty()
+                            LocalActivityMedia(source, if (mime.startsWith("video/")) "视频" else "图片", mime)
+                        }
+                    }
+                    ActivityMediaTile(media ?: LocalActivityMedia("", "正在读取媒体", ""), square) {
+                        IconButton(enabled = !saving, onClick = {
+                            if (source in grants) { release(listOf(source)); grants = ArrayList(grants - source) }
+                            sources = ArrayList(sources - source)
+                        }, modifier = Modifier.align(Alignment.TopEnd)) {
+                            Icon(Icons.Outlined.Close, "移除此媒体", Modifier.size(23.dp)
+                                .background(Color.Black.copy(alpha = .55f), CircleShape).padding(3.dp), tint = Color.White)
+                        }
+                    }
+                }
+                item(key = "add-attachment", contentType = "add-attachment") {
+                    Box(square.clip(MaterialTheme.shapes.small).background(MaterialTheme.colorScheme.surfaceVariant)
                         .clickable(enabled = !saving, role = Role.Button) { files.launch(arrayOf("image/*", "video/*")) },
                         contentAlignment = Alignment.Center) {
                         Icon(Icons.Outlined.Add, "添加图片或视频", Modifier.size(29.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                items(sources.chunked(3), key = { it.first() }) { row ->
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        row.forEach { source ->
-                            val media by produceState(original[source], source) {
-                                if (value == null) value = withContext(Dispatchers.IO) {
-                                    val mime = runCatching { resolver.getType(Uri.parse(source)) }.getOrNull().orEmpty()
-                                    LocalActivityMedia(source, if (mime.startsWith("video/")) "视频" else "图片", mime)
-                                }
-                            }
-                            ActivityMediaTile(media ?: LocalActivityMedia("", "正在读取媒体", ""), Modifier.weight(1f).aspectRatio(1f)) {
-                                IconButton(enabled = !saving, onClick = {
-                                    if (source in grants) { release(listOf(source)); grants = ArrayList(grants - source) }
-                                    sources = ArrayList(sources - source)
-                                }, modifier = Modifier.align(Alignment.TopEnd)) {
-                                    Icon(Icons.Outlined.Close, "移除此媒体", Modifier.size(23.dp)
-                                        .background(Color.Black.copy(alpha = .55f), CircleShape).padding(3.dp), tint = Color.White)
-                                }
+                item(key = "activity-fields", span = { GridItemSpan(maxLineSpan) }) {
+                    Column {
+                        TextField(title, { title = it }, Modifier.fillMaxWidth().testTag("local_activity_title"),
+                            enabled = !saving, singleLine = true, placeholder = { Text("标题（选填）") }, colors = activityFieldColors())
+                        TextField(body, { body = it }, Modifier.fillMaxWidth().testTag("local_activity_body"),
+                            enabled = !saving, minLines = 4, maxLines = 8, placeholder = { Text("分享我的动态") }, colors = activityFieldColors())
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        val pickAuthor = {
+                            focus.clearFocus()
+                            keyboard?.hide()
+                            choosing = true
+                        }
+                        if (creator == null) {
+                            TextButton(enabled = !saving, onClick = pickAuthor) { Text("关联作者（选填）") }
+                        } else {
+                            Row(Modifier.fillMaxWidth().heightIn(min = 54.dp).clip(MaterialTheme.shapes.small)
+                                .clickable(enabled = !saving, role = Role.Button, onClickLabel = "重选关联作者", onClick = pickAuthor)
+                                .padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Avatar(creator, Modifier.size(36.dp))
+                                Text(creator.name.ifBlank { creator.id }, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
-                        repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
                     }
-                }
-                item {
-                    TextField(title, { title = it }, Modifier.fillMaxWidth().testTag("local_activity_title"),
-                        enabled = !saving, singleLine = true, placeholder = { Text("标题（选填）") }, colors = activityFieldColors())
-                    TextField(body, { body = it }, Modifier.fillMaxWidth().testTag("local_activity_body"),
-                        enabled = !saving, minLines = 4, maxLines = 8, placeholder = { Text("分享我的动态") }, colors = activityFieldColors())
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    TextButton(enabled = !saving, onClick = {
-                        focus.clearFocus()
-                        keyboard?.hide()
-                        choosing = true
-                    }) { Text(creator?.let { "关联作者 · ${it.name.ifBlank { it.id }}" } ?: "关联作者（选填）",
-                        maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
             }
         }
