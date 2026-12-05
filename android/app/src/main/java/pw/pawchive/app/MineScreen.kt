@@ -15,6 +15,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
@@ -31,10 +32,9 @@ import kotlinx.coroutines.launch
 import pw.pawchive.data.*
 
 @Composable
-fun MineScreen(app: AppViewModel, dark: Boolean, toggleTheme: () -> Unit, open: (NavKey) -> Unit) {
+fun MineScreen(app: AppViewModel, dark: Boolean, toggleTheme: () -> Unit, open: (NavKey) -> Unit, activityCount: Int = 0) {
     val account by app.account.collectAsStateWithLifecycle()
-    val profileFlow = remember(account.owner) { app.repo.localProfiles.profile(account.owner) }
-    val profile by profileFlow.collectAsStateWithLifecycle(LocalProfile())
+    val profile = currentLocalProfile(app, account.owner)
     val follows by app.follows.collectAsStateWithLifecycle()
     val blocked by app.blocked.collectAsStateWithLifecycle()
     var expanded by rememberSaveable(account.owner) { mutableStateOf(false) }
@@ -69,14 +69,21 @@ fun MineScreen(app: AppViewModel, dark: Boolean, toggleTheme: () -> Unit, open: 
                     Icon(Icons.Outlined.Edit, "修改本地昵称和头像", Modifier.size(17.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            listOf(Triple("关注", follows.size, "author"), Triple("屏蔽", blocked.size, "blocked")).forEachIndexed { index, (label, count, kind) ->
-                val regularX = width * (if (index == 0) .25f else .75f) - 36.dp
+            for (index in 1..2) {
+                VerticalDivider(Modifier.offset(x = width * (index / 3f), y = 129.dp).height(24.dp)
+                    .alpha(1f - motion.value), color = MaterialTheme.colorScheme.outlineVariant)
+            }
+            listOf(Triple("动态", activityCount, MyActivitiesKey(account.owner)),
+                Triple("关注", follows.size, CollectionKey("author")),
+                Triple("屏蔽", blocked.size, CollectionKey("blocked"))).forEachIndexed { index, (label, count, destination) ->
+                val regularX = width * (index / 3f)
                 val expandedX = side
                 val x = regularX + (expandedX - regularX) * motion.value
-                val y = 114.dp + ((if (index == 0) 72.dp else 132.dp) - 114.dp) * motion.value
-                val counterWidth = 72.dp + (width - side - 72.dp) * motion.value
+                val y = 114.dp + (56.dp + 48.dp * index - 114.dp) * motion.value
+                val regularWidth = width / 3
+                val counterWidth = regularWidth + (width - side - regularWidth) * motion.value
                 ProfileCounter(label, count, motion.value, Modifier.offset { IntOffset(x.roundToPx(), y.roundToPx()) }.width(counterWidth).height(56.dp)
-                    .quietClick { open(CollectionKey(kind)) })
+                    .quietClick { if (destination !is MyActivitiesKey || !account.restoring) open(destination) })
             }
         }
         HorizontalDivider(Modifier.padding(horizontal = 20.dp), color = MaterialTheme.colorScheme.outlineVariant)
@@ -111,7 +118,7 @@ private fun ProfileCounter(label: String, count: Int, progress: Float, modifier:
     val numberStyle = LocalTextStyle.current.copy(fontSize = 16.sp)
     val reservedWidth = remember(textMeasurer, numberStyle) { textMeasurer.measure("999+", numberStyle).size.width }
     Layout(content = {
-        val key = if (label == "关注") "follow" else "blocked"
+        val key = when (label) { "动态" -> "activity"; "关注" -> "follow"; else -> "blocked" }
         Text(if (count > 999) "999+" else count.toString(), Modifier.testTag("mine_${key}_count"), fontSize = (21f - 5f * progress).sp)
         Text(label, Modifier.testTag("mine_${key}_label"), fontSize = (12f + progress).sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }, modifier = modifier) { measurables, constraints ->
@@ -140,11 +147,16 @@ internal fun ProfileAvatar(path: String?, modifier: Modifier) {
 }
 
 @Composable
+internal fun currentLocalProfile(app: AppViewModel, owner: String): LocalProfile = key(owner) {
+    val flow = remember(app, owner) { app.repo.localProfiles.profile(owner) }
+    val profile by flow.collectAsStateWithLifecycle(LocalProfile())
+    profile
+}
+
+@Composable
 internal fun UserProfileAvatar(app: AppViewModel, modifier: Modifier = Modifier) {
     val account by app.account.collectAsStateWithLifecycle()
-    val flow = remember(account.owner) { app.repo.localProfiles.profile(account.owner) }
-    val profile by flow.collectAsStateWithLifecycle(LocalProfile())
-    ProfileAvatar(profile.avatar, modifier.clip(CircleShape))
+    ProfileAvatar(currentLocalProfile(app, account.owner).avatar, modifier.clip(CircleShape))
 }
 
 @Composable

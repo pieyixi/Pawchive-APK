@@ -275,6 +275,7 @@ internal fun SideWorkCard(
     endBylinePadding: Dp = 0.dp,
     onCoverClick: (() -> Unit)? = null,
     sectionStart: Boolean = false,
+    coverContent: (@Composable (Modifier) -> Unit)? = null,
     trailing: @Composable () -> Unit,
 ) {
     val interactions = remember { MutableInteractionSource() }
@@ -304,7 +305,7 @@ internal fun SideWorkCard(
             verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-                WorkCover(post, Modifier.size(116.dp, 66.dp).then(coverInteraction), selected, localCover)
+                WorkCover(post, Modifier.size(116.dp, 66.dp).then(coverInteraction), selected, localCover, coverContent)
                 Column(Modifier.weight(1f)) {
                     Text(post.title.ifBlank { "无标题" }, fontSize = 14.sp, lineHeight = 19.sp, maxLines = 2,
                         overflow = TextOverflow.Ellipsis)
@@ -327,10 +328,12 @@ internal fun SideWorkCard(
 }
 
 @Composable
-private fun WorkCover(post: Post, modifier: Modifier, selected: Boolean? = null, localCover: java.io.File? = null) {
+private fun WorkCover(post: Post, modifier: Modifier, selected: Boolean? = null, localCover: java.io.File? = null,
+    content: (@Composable (Modifier) -> Unit)? = null) {
     Box(modifier.clip(RoundedCornerShape(5.dp))) {
         val cover = remember(post) { post.cover }
-        if (localCover != null) AsyncImage(localCover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        if (content != null) content(Modifier.fillMaxSize())
+        else if (localCover != null) AsyncImage(localCover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         else if (cover == null) PawCoverPlaceholder() else PreviewImage(cover, Modifier.fillMaxSize(), scale = ContentScale.Crop)
         if (selected != null) BulkCheckMark(selected, Modifier.align(Alignment.TopStart).padding(5.dp))
     }

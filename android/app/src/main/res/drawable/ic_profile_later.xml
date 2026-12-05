@@ -2,8 +2,8 @@
 <!-- Measured centerlines rebuilt with continuous geometric curves; 16x vector coordinates. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="26dp" android:height="26dp" android:viewportWidth="448" android:viewportHeight="448">
   <group android:scaleX="16" android:scaleY="16">
-    <path android:fillColor="#00000000" android:strokeColor="#FF000000" android:strokeWidth="1.5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M22.6,19.2A11.3,11.3 0,1 1,24.1 13.7" />
-    <path android:fillColor="#00000000" android:strokeColor="#FF000000" android:strokeWidth="1.5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M21.2,12.6L24.1,15.5L27.1,12.6" />
+    <path android:fillColor="#00000000" android:strokeColor="#FF000000" android:strokeWidth="2.0" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M22.6,19.2A11.3,11.3 0,1 1,24.1 13.7" />
+    <path android:fillColor="#00000000" android:strokeColor="#FF000000" android:strokeWidth="2.0" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M21.2,12.6L24.1,15.5L26.85,12.6" />
     <path android:fillColor="#00000000" android:strokeColor="#FF000000" android:strokeWidth="1.5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M10.3000,10.4500L10.3000,10.4500Q10.3000,9.9000 10.7723,10.1819L16.0277,13.3181Q16.5000,13.6000 16.0277,13.8819L10.7723,17.0181Q10.3000,17.3000 10.3000,16.7500Z" />
   </group>
 </vector>

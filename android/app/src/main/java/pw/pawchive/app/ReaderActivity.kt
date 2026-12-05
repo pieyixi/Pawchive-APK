@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import pw.pawchive.data.*
 import pw.pawchive.download.downloadedWorkFiles
+import pw.pawchive.download.LocalActivityStore
 import pw.pawchive.media.reader.*
 
 /** Hitomi-style full-screen reader window; parent navigation/insets remain intact. */
@@ -35,6 +36,9 @@ class ReaderActivity : ComponentActivity() {
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
         fun downloadedIntent(context: Context, row: DownloadRow) = Intent(context, ReaderActivity::class.java)
             .putExtra("downloadId", row.id)
+        fun localActivityIntent(context: Context, owner: String, activity: String, uri: String) =
+            Intent(context, ReaderActivity::class.java).putExtra("activityOwner", owner)
+                .putExtra("activityId", activity).putExtra("activityMedia", uri)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -44,10 +48,12 @@ class ReaderActivity : ComponentActivity() {
         appearanceWindow.awaitFirstComposition()
         val repository = container.repository
         val downloadId = intent.getStringExtra("downloadId")
+        val activityId = intent.getStringExtra("activityId")
+        val local = downloadId != null || activityId != null
         val service = intent.getStringExtra("service").orEmpty()
         val user = intent.getStringExtra("user").orEmpty()
         val postId = intent.getStringExtra("post").orEmpty()
-        if (downloadId == null && (service.isEmpty() || user.isEmpty() || postId.isEmpty())) return finish()
+        if (!local && (service.isEmpty() || user.isEmpty() || postId.isEmpty())) return finish()
         val initialPage = intent.getIntExtra("page", 0)
         setContent {
             val appearance by repository.appearance.state.collectAsStateWithLifecycle()
@@ -57,9 +63,21 @@ class ReaderActivity : ComponentActivity() {
             val localPages = remember(localRows) { localRows.map { Uri.parse(it.destination) } }
             var localStart by remember { mutableIntStateOf(0) }
             var error by remember { mutableStateOf<String?>(null) }
-            LaunchedEffect(service, user, postId, downloadId) {
+            LaunchedEffect(service, user, postId, downloadId, activityId) {
                 try {
-                    if (downloadId == null) {
+                    if (activityId != null) {
+                        val owner = repository.account.first { !it.restoring }.owner
+                        check(owner == intent.getStringExtra("activityOwner")) { "动态暂不可用" }
+                        val entry = LocalActivityStore(this@ReaderActivity, repository.dao).load(owner, activityId)
+                            ?: error("动态暂不可用")
+                        val images = entry.media.filterNot { it.isVideo }
+                        localStart = images.indexOfFirst { it.uri == intent.getStringExtra("activityMedia") }.coerceAtLeast(0)
+                        localRows = images.mapIndexed { index, image ->
+                            DownloadRow(index.toString(), image.name, "", image.uri, "complete", image.bytes, image.bytes)
+                        }
+                        post = Post(entry.id, "", "", entry.title.ifBlank { "本地动态" },
+                            attachments = images.mapIndexed { index, _ -> RemoteFile("$index.jpg", "/$index.jpg") })
+                    } else if (downloadId == null) {
                         post = repository.cachedPosts("post:$service:$user:$postId").firstOrNull() ?: repository.post(service, user, postId)
                     } else {
                         val selected = repository.dao.download(downloadId) ?: error("下载记录不存在")
@@ -87,10 +105,10 @@ class ReaderActivity : ComponentActivity() {
                     if (ready != null && settings != null && ready.images.isNotEmpty()) {
                         val initialSettings = remember { settings!! }
                         CompositionLocalProvider(LocalVolumePageTurn provides volume) {
-                            ReaderScreen(ready.title, remember(ready) { ready.images }, if (downloadId == null) initialPage else localStart, initialSettings,
+                            ReaderScreen(ready.title, remember(ready) { ready.images }, if (local) localStart else initialPage, initialSettings,
                                 onSettingsChange = { value -> lifecycleScope.launch { repository.setReaderSettings(value) } },
                                 onProgress = { page ->
-                                    if (downloadId == null) lifecycleScope.launch(Dispatchers.IO) {
+                                    if (!local) lifecycleScope.launch(Dispatchers.IO) {
                                         repository.dao.metadata(Metadata("reader:$service:$user:$postId", page.toString()))
                                     }
                                 },
@@ -99,7 +117,7 @@ class ReaderActivity : ComponentActivity() {
                                     ReaderTimerDialog("自动翻页间隔（秒）", 1..60, initial, onConfirm, onDismiss)
                                 },
                                 localPages = localPages,
-                                pageInfo = if (downloadId == null) null else { page ->
+                                pageInfo = if (!local) null else { page ->
                                     localRows.getOrNull(page)?.let { DownloadFileInformation(it, compact = true) }
                                 })
                         }

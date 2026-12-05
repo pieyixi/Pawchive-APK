@@ -95,6 +95,14 @@ interface PawDao {
     suspend fun trimHistory(owner: String, keep: Int)
     @Query("SELECT * FROM collections WHERE owner = :owner AND kind = :kind ORDER BY time DESC") fun watchCollection(owner: String, kind: String): Flow<List<CollectionRow>>
     @Query("SELECT * FROM collections WHERE owner = :owner AND kind = :kind ORDER BY time DESC") suspend fun collection(owner: String, kind: String): List<CollectionRow>
+    @Query("SELECT * FROM collections WHERE owner = :owner AND kind = :kind AND `key` = :key")
+    suspend fun collectionRow(owner: String, kind: String, key: String): CollectionRow?
+    @Transaction suspend fun replaceLocalActivity(
+        owner: String, id: String, activity: CollectionRow?, cleanup: CollectionRow?,
+    ) {
+        if (activity == null) uncollect(owner, "local-activity", id) else collect(activity)
+        if (cleanup == null) uncollect(owner, "local-activity-cleanup", id) else collect(cleanup)
+    }
     @Query("DELETE FROM collections WHERE owner = :owner AND kind = :kind") suspend fun clearCollection(owner: String, kind: String)
     @Upsert suspend fun download(row: DownloadRow)
     @Upsert suspend fun downloadFiles(rows: List<DownloadRow>)

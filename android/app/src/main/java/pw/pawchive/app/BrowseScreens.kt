@@ -52,6 +52,7 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.collectLatest
 import pw.pawchive.data.*
 import pw.pawchive.media.PreviewImage
+import pw.pawchive.download.LocalActivity
 
 private val WorkSizeAnimation = tween<IntSize>(210)
 private val OffscreenWorkSize = snap<IntSize>()
@@ -182,15 +183,9 @@ fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
             if (layout == null) return@HorizontalPager
             BrowseGrid(layout, grid, Modifier.fillMaxSize().testTag("home_grid_$page"), works = page == 1) {
                 if (page == 0) items(visibleCreators, key = { it.key }) { author ->
-                    Column(Modifier.fillMaxWidth().testTag("home_author_card").clip(RoundedCornerShape(6.dp)).clickable { onAuthor(author) }.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Box {
-                            Avatar(author, Modifier.size(76.dp))
-                            AvatarFollowBadge(follows.any { it.key == author.key }, author.name.ifBlank { author.id },
-                                { app.follow(author) }, Modifier.align(Alignment.BottomEnd))
-                        }
-                        Text(author.name.ifBlank { author.id }, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(top = 10.dp).testTag("home_author_name"))
-                        Text(author.service, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 4.dp))
+                    BrowseAuthorCard(author, { onAuthor(author) }, Modifier.testTag("home_author_card")) {
+                        AvatarFollowBadge(follows.any { it.key == author.key }, author.name.ifBlank { author.id },
+                            { app.follow(author) }, Modifier.align(Alignment.BottomEnd))
                     }
                 } else items(visiblePosts, key = { it.key }, contentType = { "work" }) {
                     val placement = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
@@ -227,6 +222,24 @@ fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
 }
 
 @Composable
+internal fun BrowseAuthorCard(
+    author: Creator, onClick: () -> Unit, modifier: Modifier = Modifier,
+    badge: @Composable BoxScope.() -> Unit,
+) {
+    Column(modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).clickable(onClick = onClick).padding(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Box {
+            Avatar(author, Modifier.size(76.dp))
+            badge()
+        }
+        Text(author.name.ifBlank { author.id }, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 10.dp).testTag("home_author_name"))
+        Text(author.service, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(vertical = 4.dp))
+    }
+}
+
+@Composable
 internal fun AuthorName(name: String, canCopy: Boolean, onCopied: () -> Unit) {
     val context = LocalContext.current
     val interaction = remember { MutableInteractionSource() }
@@ -256,12 +269,17 @@ internal fun AuthorName(name: String, canCopy: Boolean, onCopied: () -> Unit) {
 }
 
 @Composable
-fun FeedScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) -> Unit) {
+fun FeedScreen(
+    app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) -> Unit,
+    localActivities: List<LocalActivity> = emptyList(), onCompose: () -> Unit = {},
+    onLocalActivity: (LocalActivity) -> Unit = {}, localMenu: @Composable (LocalActivity) -> Unit = {},
+) {
     val rawPosts by app.feed.collectAsStateWithLifecycle()
     val compactFeed by app.compactFeed.collectAsStateWithLifecycle()
     val blocked by app.blocked.collectAsStateWithLifecycle()
     val blockedKeys = remember(blocked) { blocked.mapTo(HashSet(blocked.size)) { it.key } }
     val posts = remember(rawPosts, blockedKeys) { rawPosts.filterNot { it.authorKey in blockedKeys } }
+    val entries = remember(posts, localActivities) { mergeActivityFeed(posts, localActivities) }
     val follows by app.follows.collectAsStateWithLifecycle()
     val authorsByKey = remember(follows) { follows.associateBy { it.key } }
     val status by app.repo.feedStatus.collectAsStateWithLifecycle()
@@ -282,7 +300,10 @@ fun FeedScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
         follows.filterNot { it.key in blockedKeys }.sortedByDescending { maxOf(times[it.key] ?: 0, it.timestamp) }
     }
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        Text("动态", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(16.dp))
+        Row(Modifier.fillMaxWidth().height(56.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("动态", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            ComposeActivityButton(onCompose)
+        }
         if (ordered.isNotEmpty()) LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             items(ordered, key = { it.key }) { creator -> Column(Modifier.width(64.dp).clickable { onAuthor(creator) }.padding(bottom = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Avatar(creator, Modifier.size(50.dp)); Text(creator.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp))
@@ -297,45 +318,65 @@ fun FeedScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
                     if (status.running && status.total > 0) Text("${status.checked}/${status.total}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } }
                 if (status.error != null) item(key = "error") { StatusContent(false, status.error) { app.refreshFeed() } }
-                val compact = compactFeed
-                if (posts.isEmpty() || compact == null) item(key = "empty") {
-                    StatusContent(status.running || compact == null, if (follows.isEmpty()) "关注作者后在这里查看动态" else "暂无动态")
-                } else items(posts, key = { it.key }) { post ->
+                val compact = compactFeed ?: false
+                if (entries.isEmpty()) item(key = "empty") {
+                    StatusContent(status.running || compactFeed == null, if (follows.isEmpty()) "关注作者后在这里查看动态" else "暂无动态")
+                } else items(entries, key = { it.key }, contentType = { it is ActivityFeedEntry.Local }) { entry ->
+                    if (entry is ActivityFeedEntry.Local) {
+                        LocalActivityCard(entry.activity, app, compact, { onLocalActivity(entry.activity) }) { localMenu(entry.activity) }
+                        return@items
+                    }
+                    val post = (entry as ActivityFeedEntry.Remote).post
                     val author = authorsByKey[post.authorKey]
                     val name = author?.name?.ifBlank { post.user } ?: post.user
                     val time = displayTime(post.feedTimestamp)
-                    if (compact) {
-                        val byline = if (time.isBlank()) name else "$name · $time"
-                        SideWorkCard(post, byline, { onPost(post) }, onAuthor = author?.let { creator -> { onAuthor(creator) } }) {
-                            WorkMenuButton(post, app)
-                        }
-                    } else {
-                        Column(Modifier.fillMaxWidth().clickable { onPost(post) }.padding(14.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                                Box(Modifier.size(48.dp).clickable(enabled = author != null) { author?.let(onAuthor) },
-                                    contentAlignment = Alignment.Center) { Avatar(author, Modifier.size(40.dp)) }
-                                Column(Modifier.padding(start = 8.dp).weight(1f)) {
-                                    Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
-                                    Text(time, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
-                                }
-                                WorkMenuButton(post, app)
-                            }
-                            Text(post.title.ifBlank { "无标题" }, maxLines = 3, overflow = TextOverflow.Ellipsis, fontSize = 15.sp,
-                                modifier = Modifier.padding(vertical = 10.dp))
-                            post.cover?.let { cover ->
-                                var ratio by rememberSaveable(cover.path) { mutableFloatStateOf(1.6f) }
-                                AsyncImage(cover.thumbnail, "作品封面", Modifier.fillMaxWidth().aspectRatio(ratio).clip(RoundedCornerShape(5.dp)),
-                                    contentScale = ContentScale.Fit, onSuccess = { result ->
-                                        val size = result.painter.intrinsicSize
-                                        if (size.width > 0 && size.height > 0) ratio = size.width / size.height
-                                    })
-                            }
-                        }
-                        HorizontalDivider(thickness = 7.dp, color = MaterialTheme.colorScheme.surfaceVariant)
-                    }
+                    FeedWorkCard(post, name, time, compact, { onPost(post) },
+                        author?.let { creator -> { onAuthor(creator) } },
+                        avatar = { Avatar(author, it) }) { WorkMenuButton(post, app) }
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun FeedWorkCard(
+    post: Post, name: String, time: String, compact: Boolean, open: () -> Unit,
+    onAuthor: (() -> Unit)? = null, coverKey: String? = post.cover?.path,
+    coverModel: Any? = post.cover?.thumbnail,
+    fixedCoverRatio: Float? = null,
+    avatar: @Composable (Modifier) -> Unit,
+    sideCover: (@Composable (Modifier) -> Unit)? = null,
+    menu: @Composable () -> Unit,
+) {
+    if (compact) {
+        val byline = if (time.isBlank()) name else "$name · $time"
+        SideWorkCard(post, byline, open, onAuthor = onAuthor, coverContent = sideCover, trailing = menu)
+    } else {
+        Column(Modifier.fillMaxWidth().clickable(onClick = open).padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Box(Modifier.size(48.dp).clickable(enabled = onAuthor != null) { onAuthor?.invoke() },
+                    contentAlignment = Alignment.Center) { avatar(Modifier.size(40.dp)) }
+                Column(Modifier.padding(start = 8.dp).weight(1f)) {
+                    Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                    Text(time, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+                }
+                menu()
+            }
+            Text(post.title.ifBlank { "无标题" }, maxLines = 3, overflow = TextOverflow.Ellipsis, fontSize = 15.sp,
+                modifier = Modifier.padding(vertical = 10.dp))
+            if (coverModel != null || fixedCoverRatio != null && coverKey != null) {
+                var ratio by rememberSaveable(coverKey) { mutableFloatStateOf(1.6f) }
+                val frame = Modifier.fillMaxWidth().aspectRatio(fixedCoverRatio ?: ratio).clip(RoundedCornerShape(5.dp))
+                AsyncImage(coverModel, "作品封面",
+                    if (coverModel == null) frame.background(MaterialTheme.colorScheme.surfaceVariant) else frame,
+                    contentScale = if (fixedCoverRatio != null) ContentScale.Crop else ContentScale.Fit, onSuccess = { result ->
+                        val size = result.painter.intrinsicSize
+                        if (fixedCoverRatio == null && size.width > 0 && size.height > 0) ratio = size.width / size.height
+                    })
+            }
+        }
+        HorizontalDivider(thickness = 7.dp, color = MaterialTheme.colorScheme.surfaceVariant)
     }
 }
 

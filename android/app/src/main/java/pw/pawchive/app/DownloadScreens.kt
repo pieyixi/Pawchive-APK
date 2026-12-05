@@ -607,22 +607,28 @@ private fun TransferFileRow(
     if (showInfo && checked == null) DownloadFileInfoSheet(row) { showInfo = false }
 }
 
-private data class LocalVideoPreview(val frame: Bitmap?, val duration: String?)
+internal data class LocalVideoPreview(val frame: Bitmap?, val duration: String?)
 private val localVideoPreviews = android.util.LruCache<String, LocalVideoPreview>(24)
 private val localVideoPreviewGate = Semaphore(2)
 
 @Composable
-private fun DownloadVideoCover(row: DownloadRow, play: (() -> Unit)?) {
+internal fun rememberLocalVideoPreview(uri: String, bytes: Long): LocalVideoPreview? {
     val context = LocalContext.current
-    val key = "${row.destination}:${row.bytes}"
+    val key = "$uri:$bytes"
     val preview by produceState(localVideoPreviews.get(key), key) {
         value = withContext(Dispatchers.IO) {
             localVideoPreviewGate.withPermit {
-                localVideoPreviews.get(key) ?: readVideoPreview(context, Uri.parse(row.destination))
+                localVideoPreviews.get(key) ?: readVideoPreview(context, Uri.parse(uri))
                     ?.also { localVideoPreviews.put(key, it) }
             }
         }
     }
+    return preview
+}
+
+@Composable
+private fun DownloadVideoCover(row: DownloadRow, play: (() -> Unit)?) {
+    val preview = rememberLocalVideoPreview(row.destination, row.bytes)
     Box(Modifier.width(114.dp).aspectRatio(16f / 9f).clip(MaterialTheme.shapes.extraSmall)
         .background(MaterialTheme.colorScheme.surfaceVariant)) {
         preview?.frame?.let { bitmap ->

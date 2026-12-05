@@ -30,14 +30,21 @@ import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDe
 import androidx.navigation3.runtime.*
 import androidx.navigation3.ui.NavDisplay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.*
 import pw.pawchive.data.*
+import pw.pawchive.download.LocalActivityStore
+import pw.pawchive.download.newLocalActivityId
 import pw.pawchive.media.*
 
 @Serializable data object HomeKey : NavKey
 @Serializable data class WorkSearchKey(val filters: String) : NavKey
 @Serializable data object FeedKey : NavKey
 @Serializable data object MineKey : NavKey
+@Serializable data class MyActivitiesKey(val owner: String) : NavKey
+@Serializable data class LocalActivityKey(val owner: String, val id: String) : NavKey
+@Serializable data class EditActivityKey(val owner: String, val id: String, val editing: Boolean = false) : NavKey
+@Serializable data class LocalActivityVideoKey(val owner: String, val id: String, val uri: String) : NavKey
 @Serializable data class AuthorKey(val service: String, val user: String) : NavKey
 @Serializable data class PostKey(val service: String, val user: String, val post: String, val cover: RemoteFile? = null) : NavKey
 @Serializable data class VideoKey(val service: String, val user: String, val post: String, val page: Int, val cover: RemoteFile? = null) : NavKey
@@ -79,6 +86,19 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
         }
     }
     val context = LocalContext.current
+    val activityStore = remember(container) { LocalActivityStore(context, repo.dao) }
+    val account by app.account.collectAsStateWithLifecycle()
+    val activityFlow = remember(activityStore, account.owner) { activityStore.watch(account.owner) }
+    val activities by key(account.owner) { activityFlow.collectAsStateWithLifecycle(emptyList()) }
+    val latestActivities by rememberUpdatedState(activities)
+    val latestAccount by rememberUpdatedState(account)
+    LaunchedEffect(account.owner, account.restoring) {
+        if (!account.restoring) try {
+            activityStore.retryCleanup(account.owner)
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+        }
+    }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     fun open(key: NavKey) {
@@ -130,8 +150,59 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
                 WorkSearchScreen(vm, app, currentDestination == key, { latestBack() },
                     { latestOpen(PostKey(it.service, it.user, it.id)) })
             }
-            entry<FeedKey> { RootDestination(1, selectTab, container.navigationIcons) { FeedScreen(app, { latestOpen(AuthorKey(it.service, it.id)) }, { latestOpen(PostKey(it.service, it.user, it.id)) }) } }
-            entry<MineKey> { RootDestination(2, selectTab, container.navigationIcons) { MineScreen(app, latestDark, { app.action { repo.setDark(!latestDark) } }, { latestOpen(it) }) } }
+            entry<FeedKey> {
+                RootDestination(1, selectTab, container.navigationIcons) {
+                    FeedScreen(app, { latestOpen(AuthorKey(it.service, it.id)) },
+                        { latestOpen(PostKey(it.service, it.user, it.id)) }, latestActivities,
+                        onCompose = { if (!latestAccount.restoring) latestOpen(EditActivityKey(latestAccount.owner, newLocalActivityId())) },
+                        onLocalActivity = { latestOpen(LocalActivityKey(latestAccount.owner, it.id)) },
+                        localMenu = { entry ->
+                            val owner = latestAccount.owner
+                            LocalActivityMenu(app, activityStore, owner, entry.id,
+                                edit = { latestOpen(EditActivityKey(owner, entry.id, editing = true)) })
+                        })
+                }
+            }
+            entry<MineKey> {
+                RootDestination(2, selectTab, container.navigationIcons) {
+                    MineScreen(app, latestDark, { app.action { repo.setDark(!latestDark) } }, { latestOpen(it) }, latestActivities.size)
+                }
+            }
+            entry<MyActivitiesKey> { key ->
+                val entries = latestActivities.takeIf { key.owner == latestAccount.owner }.orEmpty()
+                MyActivitiesScreen(app, entries, { latestBack() },
+                    { latestOpen(LocalActivityKey(key.owner, it.id)) },
+                    { latestOpen(EditActivityKey(key.owner, newLocalActivityId())) }) { entry ->
+                    LocalActivityMenu(app, activityStore, key.owner, entry.id,
+                        edit = { latestOpen(EditActivityKey(key.owner, entry.id, editing = true)) })
+                }
+            }
+            entry<LocalActivityKey> { key ->
+                val activity = latestActivities.firstOrNull { key.owner == latestAccount.owner && it.id == key.id }
+                LocalActivityDetail(activity, { latestBack() },
+                    { creator -> latestOpen(AuthorKey(creator.service, creator.id)) },
+                    { media ->
+                        context.startActivity(ReaderActivity.localActivityIntent(context, key.owner, key.id, media.uri))
+                    }) {
+                    LocalActivityMenu(app, activityStore, key.owner, key.id,
+                        edit = { latestOpen(EditActivityKey(key.owner, key.id, editing = true)) }, afterDelete = { latestBack() })
+                }
+            }
+            entry<EditActivityKey> { key ->
+                val activity = latestActivities.firstOrNull { key.owner == latestAccount.owner && it.id == key.id }
+                if (latestAccount.restoring) Page("动态", { latestBack() }) { StatusContent(true) }
+                else if (key.owner != latestAccount.owner) Page("动态", { latestBack() }) { StatusContent(false, "动态暂不可用") }
+                else if (key.editing && activity == null) Page("编辑动态", { latestBack() }) { StatusContent(false, "动态暂不可用") }
+                else LocalActivityEditor(app, activityStore, key, activity, currentDestination == key, { latestBack() })
+            }
+            entry<LocalActivityVideoKey> { key ->
+                val activity = latestActivities.firstOrNull { key.owner == latestAccount.owner && it.id == key.id }
+                val media = activity?.media?.firstOrNull { it.isVideo && it.uri == key.uri }
+                if (media != null) ReferenceVideo(RemoteFile(media.name, media.uri), media.name,
+                    { latestBack() }, { latestBack() }, Modifier.fillMaxSize(),
+                    mediaUri = media.uri, sourceLink = "", localPlayback = true)
+                else Page("视频", { latestBack() }) { StatusContent(false, "视频暂不可用") }
+            }
             entry<AuthorKey> { key ->
                 val vm: AuthorViewModel = viewModel(factory = vmFactory { AuthorViewModel(repo, key.service, key.user) })
                 AuthorScreen(vm, app, { latestBack() }, { latestOpen(PostKey(it.service, it.user, it.id, it.cover)) },
