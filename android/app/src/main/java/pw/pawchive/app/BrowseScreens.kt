@@ -344,6 +344,7 @@ internal fun FeedWorkCard(
     post: Post, name: String, time: String, compact: Boolean, open: () -> Unit,
     onAuthor: (() -> Unit)? = null, coverKey: String? = post.cover?.path,
     coverModel: Any? = post.cover?.thumbnail,
+    fixedCoverRatio: Float? = null,
     avatar: @Composable (Modifier) -> Unit,
     sideCover: (@Composable (Modifier) -> Unit)? = null,
     menu: @Composable () -> Unit,
@@ -364,12 +365,14 @@ internal fun FeedWorkCard(
             }
             Text(post.title.ifBlank { "无标题" }, maxLines = 3, overflow = TextOverflow.Ellipsis, fontSize = 15.sp,
                 modifier = Modifier.padding(vertical = 10.dp))
-            if (coverModel != null) {
+            if (coverModel != null || fixedCoverRatio != null && coverKey != null) {
                 var ratio by rememberSaveable(coverKey) { mutableFloatStateOf(1.6f) }
-                AsyncImage(coverModel, "作品封面", Modifier.fillMaxWidth().aspectRatio(ratio).clip(RoundedCornerShape(5.dp)),
-                    contentScale = ContentScale.Fit, onSuccess = { result ->
+                val frame = Modifier.fillMaxWidth().aspectRatio(fixedCoverRatio ?: ratio).clip(RoundedCornerShape(5.dp))
+                AsyncImage(coverModel, "作品封面",
+                    if (coverModel == null) frame.background(MaterialTheme.colorScheme.surfaceVariant) else frame,
+                    contentScale = if (fixedCoverRatio != null) ContentScale.Crop else ContentScale.Fit, onSuccess = { result ->
                         val size = result.painter.intrinsicSize
-                        if (size.width > 0 && size.height > 0) ratio = size.width / size.height
+                        if (fixedCoverRatio == null && size.width > 0 && size.height > 0) ratio = size.width / size.height
                     })
             }
         }

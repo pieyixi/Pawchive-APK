@@ -179,7 +179,7 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
             }
             entry<LocalActivityKey> { key ->
                 val activity = latestActivities.firstOrNull { key.owner == latestAccount.owner && it.id == key.id }
-                LocalActivityDetail(app, activity, { latestBack() },
+                LocalActivityDetail(activity, { latestBack() },
                     { creator -> latestOpen(AuthorKey(creator.service, creator.id)) },
                     { media ->
                         context.startActivity(ReaderActivity.localActivityIntent(context, key.owner, key.id, media.uri))

@@ -114,13 +114,13 @@ internal fun LocalActivityCard(
         { modifier -> AsyncImage(coverModel, "作品封面", modifier, contentScale = ContentScale.Crop) }
     } else null
     FeedWorkCard(post, "本地动态", displayTime(activity.created), compact, open,
-        coverKey = cover?.uri, coverModel = coverModel, avatar = { UserProfileAvatar(app, it) },
+        coverKey = cover?.uri, coverModel = coverModel, fixedCoverRatio = 16f / 9f, avatar = { UserProfileAvatar(app, it) },
         sideCover = sideCover, menu = menu)
 }
 
 @Composable
 internal fun LocalActivityDetail(
-    app: AppViewModel, activity: LocalActivity?, back: () -> Unit, author: (Creator) -> Unit,
+    activity: LocalActivity?, back: () -> Unit, author: (Creator) -> Unit,
     openImage: (LocalActivityMedia) -> Unit, menu: @Composable () -> Unit,
 ) {
     if (activity == null) {
@@ -147,11 +147,10 @@ internal fun LocalActivityDetail(
         },
         info = {
             DetailTitle(post.title)
-            DetailByline("本地动态", displayTime(activity.created), avatar = { UserProfileAvatar(app, it) })
-            activity.creator?.let { creator ->
-                Text("关联作者 · " + creator.name.ifBlank { creator.id },
-                    Modifier.quietClick { author(creator) }, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
-            }
+            val creator = activity.creator
+            DetailByline(creator?.let { it.name.ifBlank { it.id } } ?: "本地动态",
+                displayTime(activity.created), onAuthor = creator?.let { { author(it) } },
+                nameLabel = "关联作者".takeIf { creator != null }, avatar = { Avatar(creator, it) })
             if (activity.body.isNotBlank()) DetailBody(AnnotatedString(activity.body))
         },
         toolbarActions = { menu() })
@@ -162,16 +161,14 @@ internal fun LocalActivityMenu(
     app: AppViewModel, store: LocalActivityStore, owner: String, id: String,
     edit: () -> Unit, afterDelete: () -> Unit = {},
 ) {
-    var menu by remember { mutableStateOf(false) }
     var confirm by rememberSaveable { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    Box {
-        IconButton({ menu = true }, enabled = !deleting) { Icon(Icons.Outlined.MoreVert, "管理动态") }
-        DropdownMenu(menu, { menu = false }) {
-            DropdownMenuItem(text = { Text("编辑") }, onClick = { menu = false; edit() })
-            DropdownMenuItem(text = { Text("删除") }, onClick = { menu = false; confirm = true })
-        }
+    CardMenuButton("管理动态", enabled = !deleting) {
+        listOf(
+            CardMenuAction("编辑", Icons.Outlined.Edit, edit),
+            CardMenuAction("删除", Icons.Outlined.DeleteOutline) { confirm = true },
+        )
     }
     if (confirm) PawConfirmationDialog("删除这条动态？", "删除", { confirm = false }, {
         confirm = false

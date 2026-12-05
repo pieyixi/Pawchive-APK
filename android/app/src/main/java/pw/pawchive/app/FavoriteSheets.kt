@@ -72,48 +72,69 @@ internal fun FavoriteSheetAction(label: String, icon: ImageVector, onClick: () -
 }
 
 @Composable
-internal fun WorkMenuButton(post: Post, app: AppViewModel, modifier: Modifier = Modifier) {
+internal fun CardMenuButton(
+    description: String, modifier: Modifier = Modifier, enabled: Boolean = true,
+    actions: @Composable () -> List<CardMenuAction>,
+) {
     var menu by remember { mutableStateOf(false) }
-    var pickFolder by rememberSaveable(post.key) { mutableStateOf(false) }
-    IconButton(onClick = { menu = true }, modifier = modifier.size(48.dp)) {
-        Icon(Icons.Outlined.MoreVert, "作品菜单", Modifier.size(17.dp))
+    IconButton(onClick = { menu = true }, modifier = modifier.size(48.dp), enabled = enabled) {
+        Icon(Icons.Outlined.MoreVert, description, Modifier.size(17.dp))
     }
-    if (pickFolder) WorkFavoriteSheet(app, post) { pickFolder = false }
     if (menu) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         val sheetScope = rememberCoroutineScope()
-        val library by app.favoriteLibrary.collectAsStateWithLifecycle()
-        val later by app.later.collectAsStateWithLifecycle()
-        val blocked by app.blocked.collectAsStateWithLifecycle()
-        val follows by app.follows.collectAsStateWithLifecycle()
-        val isSaved = library.folderOf(post.key) != null
+        var closing by remember { mutableStateOf(false) }
+        val items = actions()
         fun select(action: () -> Unit) {
+            if (closing) return
+            closing = true
             sheetScope.launch {
-                sheetState.hide()
-                menu = false
-                action()
+                try {
+                    sheetState.hide()
+                    menu = false
+                    action()
+                } finally { closing = false }
             }
         }
         FavoriteBottomSheet(onDismiss = { menu = false }, sheetState = sheetState) {
             FavoriteSheetGroup(Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
                 val line = MaterialTheme.colorScheme.onSurface.copy(alpha = .14f)
                 val onePixel = with(LocalDensity.current) { 1f.toDp() }
-                FavoriteSheetAction(if (later.any { it.key == post.key }) "移出稍后再看" else "稍后再看", Icons.Outlined.WatchLater) {
-                    select { app.later(post) }
-                }
-                if (follows.none { it.key == post.authorKey }) {
-                    HorizontalDivider(Modifier.padding(horizontal = 14.dp), thickness = onePixel, color = line)
-                    FavoriteSheetAction(if (blocked.any { it.key == post.authorKey }) "取消屏蔽作者" else "屏蔽作者", Icons.Outlined.Block) {
-                        select { app.block(post) }
-                    }
-                }
-                HorizontalDivider(Modifier.padding(horizontal = 14.dp), thickness = onePixel, color = line)
-                FavoriteSheetAction(if (isSaved) "管理收藏" else "收藏", if (isSaved) Icons.Outlined.Star else Icons.Outlined.StarOutline) {
-                    select { pickFolder = true }
+                items.forEachIndexed { index, item ->
+                    if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 14.dp), thickness = onePixel, color = line)
+                    FavoriteSheetAction(item.label, item.icon) { select(item.onClick) }
                 }
             }
         }
     }
+}
+
+internal data class CardMenuAction(val label: String, val icon: ImageVector, val onClick: () -> Unit)
+
+@Composable
+internal fun WorkMenuButton(post: Post, app: AppViewModel, modifier: Modifier = Modifier) {
+    var pickFolder by rememberSaveable(post.key) { mutableStateOf(false) }
+    CardMenuButton("作品菜单", modifier) {
+        val library by app.favoriteLibrary.collectAsStateWithLifecycle()
+        val later by app.later.collectAsStateWithLifecycle()
+        val blocked by app.blocked.collectAsStateWithLifecycle()
+        val follows by app.follows.collectAsStateWithLifecycle()
+        val isSaved = library.folderOf(post.key) != null
+        buildList {
+            add(CardMenuAction(if (later.any { it.key == post.key }) "移出稍后再看" else "稍后再看", Icons.Outlined.WatchLater) {
+                app.later(post)
+            })
+            if (follows.none { it.key == post.authorKey }) {
+                add(CardMenuAction(if (blocked.any { it.key == post.authorKey }) "取消屏蔽作者" else "屏蔽作者", Icons.Outlined.Block) {
+                    app.block(post)
+                })
+            }
+            add(CardMenuAction(if (isSaved) "管理收藏" else "收藏", if (isSaved) Icons.Outlined.Star else Icons.Outlined.StarOutline) {
+                pickFolder = true
+            })
+        }
+    }
+    if (pickFolder) WorkFavoriteSheet(app, post) { pickFolder = false }
 }
 
 @Composable

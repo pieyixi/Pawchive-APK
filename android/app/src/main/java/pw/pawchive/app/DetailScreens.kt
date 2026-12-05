@@ -33,6 +33,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.input.nestedscroll.*
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -195,14 +196,19 @@ private fun interpolateRect(start:Rect,end:Rect,fraction:Float)=Rect(
 
 @Composable
 internal fun DetailByline(name: String, subtitle: String, onAuthor: (() -> Unit)? = null,
-    avatar: @Composable (Modifier) -> Unit, action: @Composable () -> Unit = {},
+    nameLabel: String? = null, avatar: @Composable (Modifier) -> Unit, action: @Composable () -> Unit = {},
 ) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(Modifier.weight(1f).then(if (onAuthor != null) Modifier.clickable(onClick = onAuthor) else Modifier),
             verticalAlignment = Alignment.CenterVertically) {
             avatar(Modifier.size(42.dp))
             Column(Modifier.padding(start = 10.dp)) {
-                Text(name, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (nameLabel == null) Text(name, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                else Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(name, Modifier.weight(1f, fill = false), fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.width(with(LocalDensity.current) { 14.sp.toDp() }))
+                    Text(nameLabel, fontSize = 12.sp, maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 Text(subtitle, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
