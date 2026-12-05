@@ -137,6 +137,35 @@ internal class PublicWorkFiles(private val context: Context, private val private
         false
     }
 
+    fun rename(uri: Uri, directory: String, oldName: String, newName: String): Uri {
+        check(hasFileAt(uri, directory, oldName)) { "原文件已移动或不存在" }
+        val target = File(File(directoryRoot, directory), newName)
+        if (uri.scheme == "file") {
+            val source = File(requireNotNull(uri.path))
+            check(Files.isRegularFile(source.toPath(), LinkOption.NOFOLLOW_LINKS)) { "原文件已移动或不存在" }
+            try {
+                Files.move(source.toPath(), target.toPath())
+            } catch (_: java.nio.file.FileAlreadyExistsException) {
+                error("当前目录已有同名文件")
+            }
+            return Uri.fromFile(target)
+        }
+        check(Build.VERSION.SDK_INT >= 29 && uri.authority == "media") { "无法重命名此文件" }
+        check(!target.exists() || target.canonicalFile == File(target.parentFile, oldName).canonicalFile) { "当前目录已有同名文件" }
+        fun updateName(name: String): Int = resolver.update(uri, ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime(name))
+        }, null, null)
+        check(updateName(newName) == 1) { "系统未能更改文件名" }
+        try {
+            check(hasFileAt(uri, directory, newName)) { "系统未能使用此文件名，请检查是否重名" }
+        } catch (error: Exception) {
+            runCatching { updateName(oldName) }.exceptionOrNull()?.let(error::addSuppressed)
+            throw error
+        }
+        return uri
+    }
+
     fun delete(uri: Uri, workDirectory: String? = null): Boolean {
         val deleted = if (uri.scheme == "file") File(requireNotNull(uri.path)).delete()
             else resolver.delete(uri, null, null) > 0

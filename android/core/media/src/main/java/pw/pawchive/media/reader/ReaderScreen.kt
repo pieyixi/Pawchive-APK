@@ -217,6 +217,7 @@ fun ReaderScreen(title: String, files: List<RemoteFile>, initialPage: Int,
         },
         onDismiss = { downloadGrid = false },
         selectedPages = pickedPages.toSet(),
+        onSelectAll = { pickedPages = if (it) (1..files.size).toCollection(ArrayList()) else arrayListOf() },
         original = downloadOriginal,
         onOriginalChange = { downloadOriginal = it },
         onDownload = {

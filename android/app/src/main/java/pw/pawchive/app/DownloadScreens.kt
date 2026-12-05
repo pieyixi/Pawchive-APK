@@ -112,8 +112,10 @@ private fun DownloadManagePage(
     title: String,
     back: () -> Unit,
     keys: (String) -> Set<String>,
-    onDelete: (Set<String>, () -> Unit) -> Unit,
+    onDelete: (Set<String>, (Boolean) -> Unit) -> Unit,
     showToolbarDivider: Boolean = true,
+    renamableFiles: List<DownloadRow>? = null,
+    renameFile: (suspend (String, String) -> Unit)? = null,
     content: @Composable ColumnScope.(DownloadSelection) -> Unit,
 ) {
     var searching by rememberSaveable { mutableStateOf(false) }
@@ -122,12 +124,20 @@ private fun DownloadManagePage(
     var query by rememberSaveable { mutableStateOf("") }
     var selected by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     var confirm by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    var renameId by rememberSaveable { mutableStateOf<String?>(null) }
+    var renameName by rememberSaveable { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val visible = if (managing) remember(query, keys) { keys(query) } else emptySet()
-    val checked = selected.toSet()
+    val checked = selected.toSet().intersect(visible)
+    val renameTarget = checked.singleOrNull()?.let { id -> renamableFiles?.firstOrNull { it.id == id && it.status == "complete" } }
+    fun finishManaging() {
+        selected = arrayListOf()
+        managing = false
+    }
     fun leave() {
+        if (busy) return
         when {
-            managing -> { managing = false; selected = arrayListOf() }
+            managing -> finishManaging()
             searching -> { searching = false; query = "" }
             else -> back()
         }
@@ -148,13 +158,20 @@ private fun DownloadManagePage(
             ListSearchField(query, { query = it }, "搜索下载", "downloads_search_input", focusOnSearchOpen)
         }
         content(DownloadSelection(query, checked.takeIf { managing }) { key ->
-            managing = true
-            selected = ArrayList(if (key in checked) checked - key else checked + key)
+            if (!busy) {
+                managing = true
+                selected = ArrayList(if (key in checked) checked - key else checked + key)
+            }
         })
         if (managing) {
-            BulkSelectionBar(visible.isNotEmpty() && visible.all { it in checked }, visible.isNotEmpty(), {
+            BulkSelectionBar(visible.isNotEmpty() && visible.all { it in checked }, visible.isNotEmpty() && !busy, {
                 selected = ArrayList(if (it) checked + visible else checked - visible)
             }) {
+                if (renamableFiles != null && renameFile != null) {
+                    TextButton(enabled = renameTarget != null && !busy, onClick = {
+                        renameTarget?.let { row -> renameName = row.name; renameId = row.id }
+                    }) { Text("重命名") }
+                }
                 TextButton(enabled = checked.isNotEmpty() && !busy, onClick = { confirm = ArrayList(checked) }) {
                     Text(if (busy) "删除中" else "删除")
                 }
@@ -168,12 +185,51 @@ private fun DownloadManagePage(
             val deleting = confirm.toSet()
             confirm = arrayListOf()
             busy = true
-            onDelete(deleting) {
+            onDelete(deleting) { removed ->
                 busy = false
-                selected = ArrayList(selected.toSet() - deleting)
+                if (removed) finishManaging()
             }
         },
     ) { Text("文件会从手机删除，正在下载的任务也会取消。") }
+    val editing = renameId
+    if (editing != null && renameFile != null) DownloadFileNameDialog(
+        editing, renameName, dismiss = { renameId = null }, rename = renameFile,
+        saved = { renameId = null; finishManaging() },
+    )
+}
+
+@Composable
+private fun DownloadFileNameDialog(
+    id: String, originalName: String, dismiss: () -> Unit,
+    rename: suspend (String, String) -> Unit, saved: () -> Unit,
+) {
+    var name by rememberSaveable(id) { mutableStateOf(originalName) }
+    var error by remember(id) { mutableStateOf<String?>(null) }
+    var saving by remember(id) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    PawConfirmationDialog(
+        title = "重命名文件", confirmLabel = "保存", onDismiss = { if (!saving) dismiss() },
+        confirmEnabled = !saving && name.isNotBlank() && name.trim() != originalName,
+        onConfirm = save@{
+            if (saving) return@save
+            saving = true
+            scope.launch {
+                try {
+                    rename(id, name)
+                    saved()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    error = e.message ?: "重命名失败"
+                } finally { saving = false }
+            }
+        },
+    ) {
+        OutlinedTextField(name, { name = it; error = null },
+            modifier = Modifier.fillMaxWidth().testTag("download_file_name"), enabled = !saving, singleLine = true,
+            label = { Text("文件名") }, isError = error != null,
+            supportingText = error?.let { message -> { Text(message) } })
+    }
 }
 
 private val searchWhitespace = Regex("""\s+""")
@@ -274,12 +330,14 @@ fun TransferScreen(
     }
 }
 
-private fun deleteDownloadSelection(app: AppViewModel, coordinator: DownloadCoordinator, files: Set<String>, done: () -> Unit) {
+private fun deleteDownloadSelection(app: AppViewModel, coordinator: DownloadCoordinator, files: Set<String>, done: (Boolean) -> Unit) {
     app.action {
+        var removed = false
         try {
             val failed = coordinator.deleteFiles(files)
-            app.messages.emit(if (failed == 0) "已删除下载文件" else "有 $failed 个文件未能删除")
-        } finally { done() }
+            removed = failed == 0 || failed < files.size
+            app.messages.tryEmit(if (failed == 0) "已删除下载文件" else "有 $failed 个文件未能删除")
+        } finally { done(removed) }
     }
 }
 
@@ -313,20 +371,23 @@ internal fun DownloadedWorkScreen(
     var extracting by remember(key) { mutableStateOf<String?>(null) }
 
     val ready = contents
+    val pager = if (ready != null) rememberPagerState(
+        initialPage = if (ready.images.isNotEmpty()) 0 else if (ready.videos.isNotEmpty()) 1 else if (ready.files.isNotEmpty()) 2 else 0,
+        pageCount = { 3 },
+    ) else null
     DownloadManagePage(work?.title ?: "已下载文件", back, keys = { query ->
         ready?.search(query)?.let { filtered ->
             (filtered.images.flatMap { it.rows } + filtered.videos.flatMap { it.rows } + filtered.files)
                 .mapTo(mutableSetOf()) { it.id }
         }.orEmpty()
-    }, onDelete = { ids, done -> deleteDownloadSelection(app, coordinator, ids, done) }, showToolbarDivider = false) { state ->
-        if (ready == null) {
+    }, onDelete = { ids, done -> deleteDownloadSelection(app, coordinator, ids, done) }, showToolbarDivider = false,
+        renamableFiles = ready?.files?.takeIf { pager?.currentPage == 2 },
+        renameFile = { id, name -> coordinator.renameFile(id, name); app.messages.tryEmit("已重命名") },
+    ) { state ->
+        if (ready == null || pager == null) {
             Box(Modifier.weight(1f)) { StatusContent(true) }
         } else {
             val filtered = remember(ready, state.query) { ready.search(state.query) }
-            val pager = rememberPagerState(
-                initialPage = if (ready.images.isNotEmpty()) 0 else if (ready.videos.isNotEmpty()) 1 else if (ready.files.isNotEmpty()) 2 else 0,
-                pageCount = { 3 },
-            )
             val imagesState = rememberLazyGridState()
             val videosState = rememberLazyListState()
             val filesState = rememberLazyListState()

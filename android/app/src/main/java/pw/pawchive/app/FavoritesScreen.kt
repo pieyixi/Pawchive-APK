@@ -69,6 +69,7 @@ internal fun FavoritesScreen(
     var creating by rememberSaveable(owner) { mutableStateOf(false) }
     var renamingId by rememberSaveable(owner) { mutableStateOf<String?>(null) }
     var removing by rememberSaveable(owner, folderId) { mutableStateOf(false) }
+    var deleting by remember(owner, folderId) { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     fun closeSearch() {
@@ -78,6 +79,7 @@ internal fun FavoritesScreen(
         searching = false
     }
     fun back() {
+        if (deleting) return
         when {
             managing && !initialManaging -> { managing = false; selections = arrayListOf() }
             searching -> closeSearch()
@@ -86,6 +88,7 @@ internal fun FavoritesScreen(
     }
     BackHandler(searching || managing && !initialManaging, onBack = ::back)
     fun select(key: String) {
+        if (deleting) return
         if (!managing) {
             closeSearch()
             managing = true
@@ -178,16 +181,16 @@ internal fun FavoritesScreen(
                 )
             }
             if (managing) {
-                BulkSelectionBar(selectable.isNotEmpty() && selected.size == selectable.size, selectable.isNotEmpty(),
+                BulkSelectionBar(selectable.isNotEmpty() && selected.size == selectable.size, selectable.isNotEmpty() && !deleting,
                     { selections = if (it) ArrayList(selectable) else arrayListOf() }) {
                     if (folderId == null) {
-                        TextButton(onClick = { renamingId = selected.singleOrNull() }, enabled = selected.size == 1) {
+                        TextButton(onClick = { renamingId = selected.singleOrNull() }, enabled = selected.size == 1 && !deleting) {
                             Text("重命名")
                         }
-                        TextButton(onClick = { removing = true }, enabled = selected.isNotEmpty()) { Text("删除收藏夹") }
+                        TextButton(onClick = { removing = true }, enabled = selected.isNotEmpty() && !deleting) { Text("删除收藏夹") }
                     } else {
-                        TextButton(onClick = { removing = true }, enabled = selected.isNotEmpty()) { Text("取消收藏") }
-                        TextButton(onClick = { pickMoveFolder = true }, enabled = selected.isNotEmpty()) { Text("移动到") }
+                        TextButton(onClick = { removing = true }, enabled = selected.isNotEmpty() && !deleting) { Text("取消收藏") }
+                        TextButton(onClick = { pickMoveFolder = true }, enabled = selected.isNotEmpty() && !deleting) { Text("移动到") }
                     }
                 }
             }
@@ -209,17 +212,26 @@ internal fun FavoritesScreen(
             app.moveFavorites(owner, folderId, it.id, selected)
             selections = arrayListOf()
         })
-    if (ready && removing && folderId == null) PawConfirmationDialog("删除所选收藏夹？", "删除", { removing = false }, {
+    fun removeSelected() {
         removing = false
-        app.action("remove-favorite-folders") { app.repo.deleteFavoriteFolders(owner, selected) }
-        selections = arrayListOf()
-        managing = false
-    }) { Text("其中的作品会移入默认收藏夹。") }
-    if (ready && removing && folderId != null) PawConfirmationDialog("取消收藏所选作品？", "取消收藏", { removing = false }, {
-        removing = false
-        app.removeFavorites(owner, works.filter { it.post.key in selected }.map(FavoriteEntry::post))
-        selections = arrayListOf()
-    }, cancelLabel = "保留收藏")
+        deleting = true
+        app.action {
+            try {
+                if (folderId == null) app.repo.deleteFavoriteFolders(owner, selected)
+                else app.removeFavorites(owner, works.filter { it.post.key in selected }.map(FavoriteEntry::post))
+                selections = arrayListOf()
+                managing = false
+            } finally { deleting = false }
+        }
+    }
+    if (ready && removing && folderId == null) {
+        PawConfirmationDialog("删除所选收藏夹？", "删除", { removing = false }, ::removeSelected) {
+            Text("其中的作品会移入默认收藏夹。")
+        }
+    }
+    if (ready && removing && folderId != null) {
+        PawConfirmationDialog("取消收藏所选作品？", "取消收藏", { removing = false }, ::removeSelected, cancelLabel = "保留收藏")
+    }
 }
 
 private fun normalizedFavoriteText(text: String) =

@@ -115,6 +115,13 @@ interface PawDao {
     suspend fun extractedFilesForWork(key: String): List<DownloadRow>
     @Query("SELECT id FROM downloads WHERE postKey = :key AND (name LIKE '%.zip' OR name LIKE '%.rar')")
     suspend fun archiveIdsForWork(key: String): List<String>
+    @Query("""SELECT EXISTS(SELECT 1 FROM downloads WHERE postKey = :key AND directory = :directory
+        AND id != :id AND name = :name COLLATE NOCASE AND status != 'extracted')""")
+    suspend fun hasDownloadName(key: String, directory: String, id: String, name: String): Boolean
+    @Transaction suspend fun finishDownloadRename(row: DownloadRow, manifests: List<Metadata>) {
+        download(row)
+        manifests.forEach { metadata(it) }
+    }
     @Query("DELETE FROM downloads WHERE id = :id AND status NOT IN ('queued','running')") suspend fun removeDownloadRecord(id: String)
     @Query("DELETE FROM downloads WHERE status NOT IN ('queued','running')") suspend fun clearDownloadRecords()
     @Query("SELECT * FROM downloads WHERE id = :id") suspend fun download(id: String): DownloadRow?

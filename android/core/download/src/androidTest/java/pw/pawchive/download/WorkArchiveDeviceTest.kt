@@ -41,6 +41,41 @@ class WorkArchiveDeviceTest {
     @Test fun restoresAMemberDeletedOutsideTheAppWithoutADuplicateRecord() = restoreExternallyDeletedMember(legacy = false)
     @Test fun restoresALegacyMemberDeletedOutsideTheAppWithoutADuplicateRecord() = restoreExternallyDeletedMember(legacy = true)
 
+    @Test fun renamesRealArchiveAndKeepsRenamedMemberInTheRecoveryManifest() =
+        withArchive("fixture.bin", { context, uri -> writeZip(context, uri, "pages/1.jpg") }) { context, repo, coordinator, source, row ->
+            coordinator.renameFile(row.id, "fixture.zip")
+            val archive = requireNotNull(repo.dao.download(row.id))
+            assertEquals("fixture.zip", archive.name)
+            assertEquals(DownloadKind.ARCHIVE, downloadKind(archive))
+            assertFalse(File(requireNotNull(source.path)).exists())
+            assertTrue(File(requireNotNull(Uri.parse(archive.destination).path)).exists())
+            assertEquals(2, coordinator.extractArchive(archive, false).written)
+
+            val member = repo.dao.downloads().first().single { it.directory == "pages" }
+            coordinator.renameFile(member.id, "renamed.jpg")
+            val renamed = requireNotNull(repo.dao.download(member.id))
+            assertEquals("renamed.jpg", renamed.name)
+            assertEquals(0, coordinator.extractArchive(archive, false).written)
+            assertEquals(0, coordinator.deleteFiles(setOf(member.id)))
+            assertEquals(ArchiveExtractionResult(1, true), coordinator.extractArchive(archive, false))
+            val restored = requireNotNull(repo.dao.download(member.id))
+            assertEquals(renamed.destination, restored.destination)
+            assertEquals("fixture", context.contentResolver.openInputStream(Uri.parse(restored.destination))
+                ?.bufferedReader()?.use { it.readText() })
+        }
+
+    @Test fun renameDoesNotOverwriteAnExistingFileOrAcceptAPath() =
+        withArchive("fixture.bin", { context, uri -> writeZip(context, uri, "pages/1.jpg") }) { _, repo, coordinator, source, row ->
+            val original = File(requireNotNull(source.path))
+            val existing = File(original.parentFile, "existing.zip").apply { writeText("existing") }
+            for (name in listOf(existing.name, "../other.zip", "subdir/other.zip")) {
+                assertTrue(runCatching { coordinator.renameFile(row.id, name) }.isFailure)
+                assertEquals(row, repo.dao.download(row.id))
+                assertTrue(original.exists())
+                assertEquals("existing", existing.readText())
+            }
+        }
+
     private fun restoreExternallyDeletedMember(legacy: Boolean) =
         withArchive("fixture.zip", { context, uri -> writeZip(context, uri, "pages/1.jpg") }) { _, repo, coordinator, _, row ->
             assertEquals(2, coordinator.extractArchive(row, false).written)

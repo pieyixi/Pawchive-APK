@@ -29,6 +29,7 @@ import org.junit.*
 import org.junit.Assert.*
 import org.junit.runner.RunWith
 import pw.pawchive.data.*
+import pw.pawchive.download.DownloadCoordinator
 import java.io.File
 import java.util.Collections
 
@@ -85,6 +86,47 @@ class ProfileRedesignTest {
         val bitmap = compose.onRoot().captureToImage().asAndroidBitmap()
         File(compose.activity.cacheDir, name).outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
+    @Test fun fileRenameRequiresOneSelectionAndDeletingExitsManagement() {
+        val work = DownloadWork("fixture-download", "fixture-download", "文件测试", "QA", null)
+        val first = File(vault, "one.bin").apply { writeText("first") }
+        val second = File(vault, "two.txt").apply { writeText("second") }
+        runBlocking {
+            repo.dao.downloadWork(work)
+            repo.dao.downloadFiles(listOf(first, second).map {
+                DownloadRow(it.name, it.name, "", Uri.fromFile(it).toString(), "complete", postKey = work.key)
+            })
+        }
+        compose.runOnUiThread {
+            val coordinator = DownloadCoordinator(compose.activity, repo)
+            compose.activity.setContent { PawTheme(false) { DownloadedWorkScreen(work.key, app, coordinator, {}, {}) } }
+        }
+        compose.waitUntil(5000) { compose.onAllNodesWithText(first.name).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("批量管理").performClick()
+        val rename = compose.onNodeWithText("重命名")
+        rename.assertIsNotEnabled()
+        compose.onNodeWithText(first.name).performClick()
+        rename.assertIsEnabled()
+        compose.onNodeWithText(second.name).performClick()
+        rename.assertIsNotEnabled()
+        compose.onNodeWithText(second.name).performClick()
+        rename.performClick()
+        compose.onNodeWithTag("download_file_name").assertTextContains(first.name)
+        compose.onNodeWithText("取消").performClick()
+        compose.onNodeWithText("删除").performClick()
+        compose.onNode(hasText("取消") and hasAnyAncestor(isDialog())).performClick()
+        assertTrue(first.exists())
+        rename.assertIsEnabled()
+        compose.onNodeWithText("删除").performClick()
+        compose.onNode(hasText("删除") and hasAnyAncestor(isDialog())).performClick()
+        compose.waitUntil(5000) {
+            !first.exists() && compose.onAllNodesWithContentDescription("批量管理").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithContentDescription("批量管理").assertIsDisplayed()
+        rename.assertDoesNotExist()
+        compose.onNodeWithText(second.name).assertIsDisplayed()
+        assertTrue(second.exists())
+    }
+
     @Test fun avatarReversesAndPencilPersistsNickname() {
         runBlocking {
             val owner = "account:$ownerName"

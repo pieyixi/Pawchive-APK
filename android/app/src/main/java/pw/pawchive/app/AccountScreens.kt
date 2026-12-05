@@ -52,6 +52,7 @@ fun CollectionScreen(kind: String, app: AppViewModel, back: () -> Unit, author: 
     var managing by rememberSaveable(owner, kind) { mutableStateOf(false) }
     var selections by rememberSaveable(owner, kind) { mutableStateOf(arrayListOf<String>()) }
     var confirming by rememberSaveable(owner, kind) { mutableStateOf(false) }
+    var deleting by remember(owner, kind) { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     fun closeSearch() {
@@ -61,6 +62,7 @@ fun CollectionScreen(kind: String, app: AppViewModel, back: () -> Unit, author: 
         query = ""
     }
     fun leave() {
+        if (deleting) return
         when {
             managing -> { managing = false; selections = arrayListOf() }
             searching -> closeSearch()
@@ -85,6 +87,7 @@ fun CollectionScreen(kind: String, app: AppViewModel, back: () -> Unit, author: 
     val visible = remember(matching) { matching.mapTo(linkedSetOf(), Post::key) }
     val selected = remember(selections, visible) { selections.toSet().intersect(visible) }
     fun select(key: String) {
+        if (deleting) return
         if (!managing) beginManaging()
         selections = ArrayList(if (key in selected) selected - key else selected + key)
     }
@@ -132,9 +135,9 @@ fun CollectionScreen(kind: String, app: AppViewModel, back: () -> Unit, author: 
                 }
             }
         }
-        if (managing) BulkSelectionBar(visible.isNotEmpty() && selected.size == visible.size, visible.isNotEmpty(),
+        if (managing) BulkSelectionBar(visible.isNotEmpty() && selected.size == visible.size, visible.isNotEmpty() && !deleting,
             { selections = if (it) ArrayList(visible) else arrayListOf() }) {
-            TextButton(onClick = { confirming = true }, enabled = selected.isNotEmpty()) {
+            TextButton(onClick = { confirming = true }, enabled = selected.isNotEmpty() && !deleting) {
                 Text(if (kind == "history") "删除记录" else "移出")
             }
         }
@@ -145,8 +148,14 @@ fun CollectionScreen(kind: String, app: AppViewModel, back: () -> Unit, author: 
         { confirming = false },
         {
             confirming = false
-            app.action("remove-$kind") { app.repo.removeLocalWorks(owner, kind, selected) }
-            selections = arrayListOf()
+            deleting = true
+            app.action {
+                try {
+                    app.repo.removeLocalWorks(owner, kind, selected)
+                    selections = arrayListOf()
+                    managing = false
+                } finally { deleting = false }
+            }
         },
     )
 }

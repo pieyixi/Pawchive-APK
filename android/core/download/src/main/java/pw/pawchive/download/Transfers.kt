@@ -101,6 +101,47 @@ class DownloadCoordinator internal constructor(
     suspend fun extractArchive(row: DownloadRow, deleteOriginal: Boolean): ArchiveExtractionResult =
         extractWorkArchive(context, repository, row, deleteOriginal, storage)
 
+    suspend fun renameFile(id: String, name: String) = withContext(Dispatchers.IO) {
+        val newName = name.trim()
+        require(newName.isNotBlank() && cleanDownloadName(newName, "") == newName) { "文件名含无效字符或过长" }
+        extractionMutex.withLock {
+            workDownloadMutex.withLock workLock@{
+                val dao = repository.dao
+                val row = dao.download(id)?.takeIf { it.status == "complete" } ?: error("只能重命名已下载的文件")
+                if (row.name == newName) return@workLock
+                val work = row.postKey?.let { dao.downloadWork(it) } ?: error("文件没有关联作品")
+                check(!dao.hasDownloadName(work.key, row.directory, id, newName)) { "当前目录已有同名文件" }
+                val archiveIds = when {
+                    row.archiveId != null -> listOf(requireNotNull(row.archiveId))
+                    row.url.isEmpty() -> dao.archiveIdsForWork(work.key)
+                    else -> emptyList()
+                }
+                val manifests = archiveIds.map { "archive-extracted:$it" }.chunked(500).flatMap { keys ->
+                    dao.metadataRows(keys).mapNotNull { marker ->
+                        if (marker.value == "1") return@mapNotNull null
+                        val outputs = wireJson.decodeFromString<List<ArchiveOutput>>(marker.value)
+                        if (outputs.any { it.id == id }) marker.key to outputs else null
+                    }
+                }
+                val dir = work.fileDirectory(row.directory)
+                withContext(NonCancellable) {
+                    val uri = storage.rename(Uri.parse(row.destination), dir, row.name, newName)
+                    val destination = uri.toString()
+                    try {
+                        dao.finishDownloadRename(row.copy(name = newName, destination = destination), manifests.map { (key, outputs) ->
+                            Metadata(key, wireJson.encodeToString(outputs.map {
+                                if (it.id == id) it.copy(name = newName, destination = destination) else it
+                            }))
+                        })
+                    } catch (error: Exception) {
+                        runCatching { storage.rename(uri, dir, newName, row.name) }.exceptionOrNull()?.let(error::addSuppressed)
+                        throw error
+                    }
+                }
+            }
+        }
+    }
+
     suspend fun deleteFiles(ids: Set<String>): Int = withContext(Dispatchers.IO) {
         extractionMutex.withLock {
             workDownloadMutex.withLock {

@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -52,6 +53,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -65,6 +67,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
@@ -124,6 +127,7 @@ fun ReaderPageGridSheet(
     onPageSelected: (Int) -> Unit,
     onDismiss: () -> Unit,
     selectedPages: Set<Int>? = null,
+    onSelectAll: (Boolean) -> Unit = {},
     original: Boolean = false,
     onOriginalChange: (Boolean) -> Unit = {},
     onDownload: () -> Unit = {},
@@ -177,15 +181,27 @@ fun ReaderPageGridSheet(
             )
         }
         if (selectedPages != null) {
+            val allSelected = pageCount > 0 && selectedPages.size == pageCount
+            val gap = with(LocalDensity.current) { MaterialTheme.typography.bodyLarge.fontSize.toDp() }
             HorizontalDivider()
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Row(Modifier.heightIn(min = 48.dp).toggleable(original, role = Role.Checkbox, onValueChange = onOriginalChange),
+                verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.heightIn(min = 48.dp).toggleable(allSelected, enabled = pageCount > 0,
+                    role = Role.Checkbox, onValueChange = onSelectAll).testTag("reader_download_all"),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(original, onCheckedChange = null)
+                    Checkbox(allSelected, onCheckedChange = null)
+                    Spacer(Modifier.size(6.dp))
+                    Text("全选")
+                }
+                Spacer(Modifier.width(gap))
+                Row(Modifier.heightIn(min = 48.dp).toggleable(original, role = Role.RadioButton,
+                    onValueChange = onOriginalChange).testTag("reader_download_original"),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(original, onClick = null)
                     Spacer(Modifier.size(6.dp))
                     Text("原图")
                 }
+                Spacer(Modifier.weight(1f))
                 Button(onClick = onDownload, enabled = selectedPages.isNotEmpty()) { Text("下载") }
             }
         }

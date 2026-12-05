@@ -3,6 +3,8 @@ package pw.pawchive.app
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.view.KeyEvent
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.*
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -20,6 +22,7 @@ import org.junit.Assert.*
 import org.junit.runner.RunWith
 import pw.pawchive.data.*
 import pw.pawchive.media.reader.PreviewReaderSource
+import pw.pawchive.media.reader.ReaderPageGridSheet
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
@@ -55,6 +58,37 @@ class ReaderInteractionTest {
     private fun fixtureBytes(): ByteArray {
         val image = Bitmap.createBitmap(300, 450, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(76, 118, 167)) }
         return try { ByteArrayOutputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it); it.toByteArray() } } finally { image.recycle() }
+    }
+
+    @Test fun selectAllChangesEveryPageWithoutTogglingOriginalQuality() {
+        val activity = compose.activity
+        val source = PreviewReaderSource(activity, emptyList())
+        var downloaded: Pair<Set<Int>, Boolean>? = null
+        try {
+            compose.runOnUiThread {
+                activity.setContent { PawTheme(false) {
+                    var selected by remember { mutableStateOf(setOf(2)) }
+                    var original by remember { mutableStateOf(false) }
+                    ReaderPageGridSheet(source, 3, 2, emptyList(), onPageSelected = {}, onDismiss = {},
+                        selectedPages = selected, original = original, onOriginalChange = { original = it },
+                        onSelectAll = { selected = if (it) (1..3).toSet() else emptySet() },
+                        onDownload = { downloaded = selected to original })
+                } }
+            }
+            val all = compose.onNodeWithTag("reader_download_all")
+            val original = compose.onNodeWithTag("reader_download_original")
+            all.assertIsOff().performClick().assertIsOn()
+            original.assertIsOff().performClick().assertIsOn()
+            all.performClick().assertIsOff()
+            original.assertIsOn()
+            compose.onNodeWithText("下载").assertIsNotEnabled()
+            all.performClick()
+            compose.onNodeWithText("下载").performClick()
+            compose.runOnIdle { assertEquals(setOf(1, 2, 3) to true, downloaded) }
+        } finally {
+            compose.runOnUiThread { activity.setContent {} }
+            source.close()
+        }
     }
 
     @Test fun migratedReaderTurnsImmediatelyHasOriginalSheetGridAndVolumeNavigation(): Unit = runBlocking {

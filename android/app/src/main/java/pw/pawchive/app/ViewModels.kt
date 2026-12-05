@@ -92,9 +92,9 @@ class AppViewModel(val repo: PawRepository) : ViewModel() {
         repo.moveFavorites(owner, from, to, posts)
         messages.emit("已移动收藏")
     }
-    fun removeFavorites(owner: String, posts: List<Post>) = action("remove-favorites") {
+    suspend fun removeFavorites(owner: String, posts: List<Post>) {
         posts.forEach { repo.favorite(it, false, owner = owner) }
-        messages.emit("已取消收藏")
+        messages.tryEmit("已取消收藏")
     }
     fun reorderFavorites(owner: String, folder: String, keys: List<String>) = action {
         repo.reorderFavorites(owner, folder, keys)
