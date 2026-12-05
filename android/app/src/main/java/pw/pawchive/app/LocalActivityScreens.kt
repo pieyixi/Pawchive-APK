@@ -106,6 +106,9 @@ internal fun LocalActivityCard(
     activity: LocalActivity, app: AppViewModel, compact: Boolean, open: () -> Unit,
     menu: @Composable () -> Unit,
 ) {
+    val account by app.account.collectAsStateWithLifecycle()
+    val profile = currentLocalProfile(app, account.owner)
+    val nickname = profile.nickname.ifBlank { account.username.orEmpty().ifBlank { "我" } }
     val post = remember(activity.id, activity.title, activity.body) {
         Post(activity.id, "", "local", activity.title.ifBlank { activity.body.trim() })
     }
@@ -115,8 +118,9 @@ internal fun LocalActivityCard(
     val sideCover: (@Composable (Modifier) -> Unit)? = if (coverModel != null) {
         { modifier -> AsyncImage(coverModel, "作品封面", modifier, contentScale = ContentScale.Crop) }
     } else null
-    FeedWorkCard(post, "本地动态", displayTime(activity.created), compact, open,
-        coverKey = cover?.uri, coverModel = coverModel, fixedCoverRatio = 16f / 9f, avatar = { UserProfileAvatar(app, it) },
+    FeedWorkCard(post, nickname, displayTime(activity.created), compact, open,
+        coverKey = cover?.uri, coverModel = coverModel, fixedCoverRatio = 16f / 9f,
+        avatar = { ProfileAvatar(profile.avatar, it.clip(CircleShape)) },
         sideCover = sideCover, menu = menu)
 }
 

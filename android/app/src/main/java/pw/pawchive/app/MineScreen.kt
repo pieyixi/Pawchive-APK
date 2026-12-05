@@ -34,8 +34,7 @@ import pw.pawchive.data.*
 @Composable
 fun MineScreen(app: AppViewModel, dark: Boolean, toggleTheme: () -> Unit, open: (NavKey) -> Unit, activityCount: Int = 0) {
     val account by app.account.collectAsStateWithLifecycle()
-    val profileFlow = remember(account.owner) { app.repo.localProfiles.profile(account.owner) }
-    val profile by profileFlow.collectAsStateWithLifecycle(LocalProfile())
+    val profile = currentLocalProfile(app, account.owner)
     val follows by app.follows.collectAsStateWithLifecycle()
     val blocked by app.blocked.collectAsStateWithLifecycle()
     var expanded by rememberSaveable(account.owner) { mutableStateOf(false) }
@@ -148,11 +147,16 @@ internal fun ProfileAvatar(path: String?, modifier: Modifier) {
 }
 
 @Composable
+internal fun currentLocalProfile(app: AppViewModel, owner: String): LocalProfile = key(owner) {
+    val flow = remember(app, owner) { app.repo.localProfiles.profile(owner) }
+    val profile by flow.collectAsStateWithLifecycle(LocalProfile())
+    profile
+}
+
+@Composable
 internal fun UserProfileAvatar(app: AppViewModel, modifier: Modifier = Modifier) {
     val account by app.account.collectAsStateWithLifecycle()
-    val flow = remember(account.owner) { app.repo.localProfiles.profile(account.owner) }
-    val profile by flow.collectAsStateWithLifecycle(LocalProfile())
-    ProfileAvatar(profile.avatar, modifier.clip(CircleShape))
+    ProfileAvatar(currentLocalProfile(app, account.owner).avatar, modifier.clip(CircleShape))
 }
 
 @Composable
