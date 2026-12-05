@@ -87,16 +87,22 @@ internal class PublicWorkFiles(private val context: Context, private val private
     private val root get() = "${Environment.DIRECTORY_DOWNLOADS}/$WorkDownloadFolder"
     private val directoryRoot get() = privateDirectory ?: publicWorkDirectory()
 
-    fun create(directory: String, name: String): Pair<Uri, String> {
+    fun create(directory: String, name: String, mimeType: String = mime(name)): Pair<Uri, String> {
         if (privateDirectory == null && Build.VERSION.SDK_INT >= 29) {
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                put(MediaStore.MediaColumns.MIME_TYPE, mime(name))
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, "$root/$directory/")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }) ?: error("无法在下载目录中创建文件")
-            return uri to (resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)
-                ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: name)
+            try {
+                val writtenName = resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)
+                    ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: name
+                return uri to writtenName
+            } catch (error: Exception) {
+                runCatching { delete(uri, directory) }.exceptionOrNull()?.let(error::addSuppressed)
+                throw error
+            }
         }
         val dir = File(directoryRoot, directory)
         check(dir.isDirectory || dir.mkdirs()) { "无法创建下载目录" }
