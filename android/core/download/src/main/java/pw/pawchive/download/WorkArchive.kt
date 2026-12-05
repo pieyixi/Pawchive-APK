@@ -14,11 +14,16 @@ import pw.pawchive.data.Metadata
 import pw.pawchive.data.PawRepository
 import pw.pawchive.data.wireJson
 import java.io.File
+import java.io.IOException
 import java.io.OutputStream
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.Charset
 import java.util.UUID
 import java.util.zip.CRC32
 import java.util.zip.CheckedOutputStream
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipException
 
 internal val extractionMutex = Mutex()
 private const val MaxArchiveEntries = 30_000
@@ -56,6 +61,8 @@ internal suspend fun extractWorkArchive(
             val archiveRow = dao.download(row.id) ?: error("原压缩包已不存在")
             val work = archiveRow.postKey?.let { dao.downloadWork(it) } ?: error("此压缩包没有关联作品")
             val marker = "archive-extracted:${archiveRow.id}"
+            val encodingKey = "archive-zip-encoding:${archiveRow.id}"
+            var encoding = if (archiveRow.name.endsWith(".zip", true)) dao.metadata(encodingKey) else null
             val saved = dao.metadata(marker)
             val previous = saved?.takeUnless { it == "1" }?.let { wireJson.decodeFromString<List<ArchiveOutput>>(it) }
             val operation = currentCoroutineContext()
@@ -103,7 +110,7 @@ internal suspend fun extractWorkArchive(
                     bytes += count
                     check(bytes <= MaxArchiveBytes) { "解压内容超过大小上限" }
                 }
-                readArchiveMembers(archiveFile) { members ->
+                readArchiveMembers(archiveFile, encoding, { encoding = it }) { members ->
                     check(members.isNotEmpty()) { "压缩包没有可解压的文件" }
                     check(previous == null || previous.map { it.entryName } == members.map { it.name }) {
                         "原压缩包的内容已变更，无法按原位置恢复"
@@ -166,7 +173,8 @@ internal suspend fun extractWorkArchive(
                 operation.ensureActive()
                 withContext(NonCancellable) {
                     locations.keys.forEach(storage::publish)
-                    dao.finishExtraction(outputs, Metadata(marker, wireJson.encodeToString(manifest)))
+                    dao.finishExtraction(outputs, Metadata(marker, wireJson.encodeToString(manifest)),
+                        encoding?.let { Metadata(encodingKey, it) })
                     committed = true
                     if (outputs.isNotEmpty() && deleteOriginal &&
                         runCatching { storage.delete(source, work.fileDirectory(archiveRow.directory)) }.getOrDefault(false)) {
@@ -225,18 +233,65 @@ private fun matchesLegacyOutput(resolver: ContentResolver, file: DownloadRow, cr
     return length == file.bytes && actual.value == crc
 }
 
-internal fun readArchiveMembers(file: File, read: (List<ArchiveMember>) -> Unit) {
+private fun isZipNameError(error: Throwable): Boolean = generateSequence(error) { it.cause }.any {
+    val message = it.message.orEmpty()
+    it is CharacterCodingException ||
+        it is IllegalArgumentException && (message.startsWith("MALFORMED") || message.startsWith("UNMAPPABLE")) ||
+        it is ZipException && message.contains("bad entry name", ignoreCase = true)
+}
+
+private fun openZip(file: File, charset: Charset): Pair<ZipFile, List<ZipEntry>> {
+    val zip = ZipFile(file, charset)
+    try {
+        check(zip.size() <= MaxArchiveEntries) { "压缩包内文件太多" }
+        return zip to zip.entries().asSequence().filterNot { it.isDirectory }.toList()
+    } catch (error: Exception) {
+        runCatching { zip.close() }.exceptionOrNull()?.let(error::addSuppressed)
+        throw error
+    }
+}
+
+// Probe names only. Payload errors must never trigger another extraction attempt.
+private fun detectZipEncoding(file: File): Charset? = legacyZipCharsets().mapNotNull { charset ->
+    try {
+        val (zip, entries) = openZip(file, charset)
+        zip.use {
+            charset to entries.asSequence().map { it.name }.filter { name -> name.any { it.code > 127 } }
+                .take(64).sumOf(::zipNameScore)
+        }
+    } catch (error: Exception) {
+        if (!isZipNameError(error)) throw error
+        null
+    }
+}.maxByOrNull { it.second }?.first
+
+internal fun readArchiveMembers(
+    file: File,
+    zipEncoding: String? = null,
+    onZipEncoding: (String) -> Unit = {},
+    read: (List<ArchiveMember>) -> Unit,
+) {
     when (file.name) {
-        "zip" -> ZipFile(file).use { zip ->
-            val members = zip.entries().asSequence().filterNot { it.isDirectory }.take(MaxArchiveEntries + 1).map { entry ->
-                ArchiveMember(entry.name, entry.size, entry.crc, false) { output ->
-                    val checked = CheckedOutputStream(output, CRC32())
-                    val count = zip.getInputStream(entry).use { it.copyTo(checked) }
-                    check(count == entry.size && checked.checksum.value == entry.crc) { "ZIP 文件校验失败" }
+        "zip" -> {
+            val (opened, entries) = try {
+                openZip(file, zipEncoding?.let(Charset::forName) ?: Charsets.UTF_8)
+            } catch (error: Exception) {
+                if (!isZipNameError(error)) throw error
+                val detected = if (zipEncoding == null) detectZipEncoding(file) else null
+                if (detected == null) throw IOException("无法读取 ZIP 内的文件名，原压缩包已保留", error)
+                onZipEncoding(detected.name())
+                openZip(file, detected)
+            }
+            opened.use { zip ->
+                val members = entries.map { entry ->
+                    ArchiveMember(entry.name, entry.size, entry.crc, false) { output ->
+                        val checked = CheckedOutputStream(output, CRC32())
+                        val count = zip.getInputStream(entry).use { it.copyTo(checked) }
+                        check(count == entry.size && checked.checksum.value == entry.crc) { "ZIP 文件校验失败" }
+                    }
                 }
-            }.toList()
-            check(members.size <= MaxArchiveEntries) { "压缩包内文件太多" }
-            read(members)
+                read(members)
+            }
         }
         "rar" -> Archive(file, ArchiveOptions.builder().maxDictionarySize(64L * 1024 * 1024).build()).use { archive ->
             check(!archive.isEncrypted) { "此压缩包需要密码" }

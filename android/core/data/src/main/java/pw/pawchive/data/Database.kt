@@ -107,9 +107,10 @@ interface PawDao {
     @Query("SELECT * FROM downloads WHERE postKey = :key AND url = :url AND status != 'cancelled' ORDER BY created DESC LIMIT 1")
     suspend fun matchingDownload(key: String, url: String): DownloadRow?
     @Query("UPDATE downloads SET status = 'extracted' WHERE id = :id AND status = 'complete'") suspend fun markArchiveExtracted(id: String)
-    @Transaction suspend fun finishExtraction(rows: List<DownloadRow>, manifest: Metadata) {
+    @Transaction suspend fun finishExtraction(rows: List<DownloadRow>, manifest: Metadata, encoding: Metadata? = null) {
         if (rows.isNotEmpty()) downloadFiles(rows)
         metadata(manifest)
+        encoding?.let { metadata(it) }
     }
     @Query("SELECT * FROM downloads WHERE postKey = :key AND status = 'complete' AND url = ''")
     suspend fun extractedFilesForWork(key: String): List<DownloadRow>

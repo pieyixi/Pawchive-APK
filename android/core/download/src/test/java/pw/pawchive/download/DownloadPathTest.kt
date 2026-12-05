@@ -141,4 +141,41 @@ class DownloadPathTest {
             assertEquals("Pawchive synthetic fixture second\n".repeat(96), restored.toString(Charsets.UTF_8.name()))
         }
     }
+
+    @Test fun legacyZipAutomaticallyRestoresNamesAndContents() {
+        for ((charset, name) in listOf(
+            "GB18030" to "中文/作品.txt",
+            "windows-31j" to "日本語/作品.txt",
+            "Big5" to "繁體/檔案.txt",
+            "EUC-KR" to "한국어.txt",
+            "IBM437" to "café.txt",
+            "windows-1252" to "café.txt",
+        )) {
+            val zip = temporary.newFolder().resolve("zip")
+            ZipOutputStream(zip.outputStream(), java.nio.charset.Charset.forName(charset)).use {
+                it.putNextEntry(ZipEntry(name))
+                it.write("preview".toByteArray())
+            }
+            var detected: String? = null
+            readArchiveMembers(zip, onZipEncoding = { detected = it }) { entries ->
+                val entry = entries.single()
+                assertEquals(charset, name, entry.name)
+                val data = ByteArrayOutputStream()
+                entry.decode(data)
+                assertEquals("preview", data.toString("UTF-8"))
+            }
+            readArchiveMembers(zip, checkNotNull(detected)) { assertEquals(name, it.single().name) }
+        }
+    }
+
+    @Test fun utf8FlagIsRespectedAndCorruptZipDoesNotTriggerLegacyDetection() {
+        val good = temporary.newFile("zip")
+        ZipOutputStream(good.outputStream()).use {
+            it.putNextEntry(ZipEntry("한국어-中文.txt"))
+            it.write(1)
+        }
+        readArchiveMembers(good, "GB18030") { assertEquals("한국어-中文.txt", it.single().name) }
+        good.writeText("not an archive")
+        assertThrows(java.util.zip.ZipException::class.java) { readArchiveMembers(good) {} }
+    }
 }
