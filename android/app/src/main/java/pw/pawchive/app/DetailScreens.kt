@@ -46,11 +46,41 @@ import pw.pawchive.media.ReferenceVideo
 @Composable
 fun DetailScreen(vm: DetailViewModel, app: AppViewModel, onBack: () -> Unit, onAuthor: () -> Unit, onImage: (Int) -> Unit, onVideo: (Int) -> Unit, onFiles: () -> Unit, onHome: () -> Unit = onBack, videoUri: (RemoteFile) -> String = {it.original}) {
     val state by vm.state.collectAsStateWithLifecycle()
+    val post = state.post
+    if (post == null) {
+        StatusContent(state.error == null, state.error, vm::load)
+        return
+    }
     val follows by app.follows.collectAsStateWithLifecycle()
     val favorites by app.favorites.collectAsStateWithLifecycle()
-    var video by rememberSaveable(vm.id) { mutableIntStateOf(-1) }
-    var expanded by rememberSaveable(vm.id) { mutableStateOf(false) }
     var pickFolder by rememberSaveable(vm.id) { mutableStateOf(false) }
+    if (pickFolder) WorkFavoriteSheet(app, post) { pickFolder = false }
+    WorkDetail(post, post.images, post.videos, onBack, onImage, onVideo, onHome, videoUri,
+        sourceLink = "$SITE/${post.service}/user/${post.user}/post/${post.id}", onLater = { app.later(post) }, onFiles = onFiles,
+        info = {
+            DetailInfo(post, state.creator, follows.any { it.key == state.creator?.key }, onAuthor, { state.creator?.let(app::follow) })
+            if (state.error != null) StatusContent(false, state.error, vm::load)
+        },
+        actions = {
+            val selected = favorites.any { it.key == post.key }
+            DetailAction(if (selected) "已收藏" else "收藏", { pickFolder = true }) {
+                Icon(if (selected) Icons.Outlined.Star else Icons.Outlined.StarOutline, null, Modifier.size(22.dp),
+                    tint = if (selected) Color(0xFFE6A700) else LocalContentColor.current)
+            }
+            DetailAction("下载文件", onFiles, primary = true)
+        })
+}
+
+@Composable
+internal fun WorkDetail(
+    post: Post, images: List<RemoteFile>, videos: List<RemoteFile>, onBack: () -> Unit, onImage: (Int) -> Unit,
+    onVideo: (Int) -> Unit, onHome: () -> Unit, videoUri: (RemoteFile) -> String,
+    sourceLink: String = "", privateMedia: Boolean = false, onLater: () -> Unit = {}, onFiles: () -> Unit = {},
+    preview: DetailPreview = RemoteDetailPreview, info: @Composable ColumnScope.() -> Unit,
+    toolbarActions: @Composable RowScope.() -> Unit = {}, actions: (@Composable RowScope.() -> Unit)? = null,
+) {
+    var video by rememberSaveable(post.key) { mutableIntStateOf(-1) }
+    var expanded by rememberSaveable(post.key) { mutableStateOf(false) }
     var origin by remember { mutableStateOf<Rect?>(null) }
     var videoTabBounds by remember { mutableStateOf(Rect.Zero) }
     var rootTop by remember { mutableFloatStateOf(0f) }
@@ -76,9 +106,6 @@ fun DetailScreen(vm: DetailViewModel, app: AppViewModel, onBack: () -> Unit, onA
         }
     }
     BoxWithConstraints(Modifier.fillMaxSize().onGloballyPositioned { rootTop = it.boundsInRoot().top }) {
-        val post = state.post
-        if (post == null) { StatusContent(state.error == null, state.error, vm::load); return@BoxWithConstraints }
-        if (pickFolder) WorkFavoriteSheet(app, post) { pickFolder = false }
         val playerHeight = (maxWidth * 9f / 16f).coerceAtLeast(200.dp)
         Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
             Box(Modifier.fillMaxWidth().height(playerHeight).testTag("detail_top_slot").onGloballyPositioned {slotBounds=it.boundsInRoot()}) {
@@ -86,32 +113,24 @@ fun DetailScreen(vm: DetailViewModel, app: AppViewModel, onBack: () -> Unit, onA
                 Column(Modifier.fillMaxSize().then(if (video >= 0 && !moving) Modifier.clearAndSetSemantics {} else Modifier)
                     .graphicsLayer { alpha = if (video >= 0 && !moving) 0f else 1f }
                     .verticalScroll(rememberScrollState())) {
-                    DetailToolbar { if(video >= 0) collapsePreview() else onBack() }
-                    Column(Modifier.padding(horizontal=12.dp,vertical=8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        DetailInfo(post, state.creator, follows.any { it.key == state.creator?.key }, onAuthor, { state.creator?.let(app::follow) })
-                        if(state.error!=null) StatusContent(false,state.error,vm::load)
-                    }
+                    DetailToolbar({ if(video >= 0) collapsePreview() else onBack() }, toolbarActions)
+                    Column(Modifier.padding(horizontal=12.dp,vertical=8.dp), verticalArrangement = Arrangement.spacedBy(10.dp), content = info)
                 }
 
             }
-            DetailMediaLayout(post, onImage, onVideo, Modifier.weight(1f),
+            DetailMediaLayout(images, videos, onImage, onVideo, Modifier.weight(1f),
                 onVideoOrigin = { index, bounds, bitmap ->
                     selectedPoster = bitmap; origin = bounds
                     video = index; expanded = true
                 },
-                onVideoTabBounds = { videoTabBounds = it })
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                val selected = favorites.any { it.key == post.key }
-                Button(onClick = { pickFolder = true }, modifier = Modifier.weight(1f).heightIn(min = 48.dp), shape = RoundedCornerShape(5.dp), colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.surfaceVariant, contentColor = MaterialTheme.colorScheme.onSurface)) {
-                    Icon(if (selected) Icons.Outlined.Star else Icons.Outlined.StarOutline, null, Modifier.size(22.dp),
-                        tint = if (selected) Color(0xFFE6A700) else LocalContentColor.current)
-                    Text(if (selected) "已收藏" else "收藏")
-                }
-                Button(onClick = onFiles, modifier = Modifier.weight(1f).heightIn(min = 48.dp), shape = RoundedCornerShape(5.dp), colors = ButtonDefaults.buttonColors(containerColor = Pink, contentColor = Color(0xFF26121A))) { Text("下载文件") }
+                onVideoTabBounds = { videoTabBounds = it }, preview = preview)
+            if (actions != null) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp), content = actions)
             }
         }
-        post.videos.getOrNull(video)?.let { file -> key(file.path) {
+        videos.getOrNull(video)?.let { file -> key(file.path) {
             // One live composition carries the poster AND controls from the first frame.
             // Uniform layer transforms avoid resizing the surface or handing off a snapshot.
             ReferenceVideo(file, post.title, { collapsePreview() }, onHome,
@@ -130,11 +149,25 @@ fun DetailScreen(vm: DetailViewModel, app: AppViewModel, onBack: () -> Unit, onA
                     alpha=if(expanded) 1f else fraction
                     shape=RoundedCornerShape(3.dp*(1-p));clip=true
                 },
-                mediaUri=videoUri(file),onLater={app.later(post)},onDownload=onFiles,
-                sourceLink="$SITE/${post.service}/user/${post.user}/post/${post.id}",
-                onPreviewBack={collapsePreview()},suspended=!expanded,previewBitmap=selectedPoster)
+                mediaUri=videoUri(file),onLater=onLater,onDownload=onFiles,sourceLink=sourceLink,
+                onPreviewBack={collapsePreview()},suspended=!expanded,previewBitmap=selectedPoster, privateMedia=privateMedia)
         } }
 
+    }
+}
+
+@Composable
+internal fun RowScope.DetailAction(
+    label: String, click: () -> Unit, primary: Boolean = false, enabled: Boolean = true,
+    icon: @Composable () -> Unit = {},
+) {
+    Button(onClick = click, enabled = enabled, modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+        shape = RoundedCornerShape(5.dp), colors = ButtonDefaults.buttonColors(
+            containerColor = if (primary) Pink else MaterialTheme.colorScheme.surfaceVariant,
+            contentColor = if (primary) Color(0xFF26121A) else MaterialTheme.colorScheme.onSurface,
+        )) {
+        icon()
+        Text(label)
     }
 }
 
@@ -142,37 +175,60 @@ private fun interpolateRect(start:Rect,end:Rect,fraction:Float)=Rect(
     start.left+(end.left-start.left)*fraction,start.top+(end.top-start.top)*fraction,
     start.right+(end.right-start.right)*fraction,start.bottom+(end.bottom-start.bottom)*fraction)
 
-@Composable private fun DetailToolbar(onBack: () -> Unit) {
+@Composable private fun DetailToolbar(onBack: () -> Unit, actions: @Composable RowScope.() -> Unit) {
     Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = onBack) { Icon(Icons.Outlined.ArrowBack, "返回") }
-        Text("作品详情", style = MaterialTheme.typography.titleMedium)
+        Text("作品详情", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+        actions()
     }
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 }
 
 @Composable private fun DetailInfo(post: Post, creator: Creator?, followed: Boolean, onAuthor: () -> Unit, onFollow: () -> Unit) {
-    ExpandableText(AnnotatedString(post.title.ifBlank { "无标题" }),"detail_title",19.sp,27.sp,FontWeight.SemiBold,selectablePreview=true)
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(Modifier.weight(1f).clickable(onClick = onAuthor), verticalAlignment = Alignment.CenterVertically) {
-            Avatar(creator, Modifier.size(42.dp))
-            Column(Modifier.padding(start = 10.dp)) {
-                Text(creator?.name ?: post.user, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text("${post.service} · ${displayTime(post.timestamp)}", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
+    DetailTitle(post.title.ifBlank { "无标题" })
+    DetailByline(creator?.name ?: post.user, "${post.service} · ${displayTime(post.timestamp)}", onAuthor,
+        avatar = { Avatar(creator, it) }) {
         if (creator != null) DetailFollowButton(followed, onFollow)
     }
     if (post.content.isNotBlank()) FoldedContent(post.content)
 }
 
+@Composable
+internal fun DetailByline(name: String, subtitle: String, onAuthor: (() -> Unit)? = null,
+    avatar: @Composable (Modifier) -> Unit, action: @Composable () -> Unit = {},
+) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.weight(1f).then(if (onAuthor != null) Modifier.clickable(onClick = onAuthor) else Modifier),
+            verticalAlignment = Alignment.CenterVertically) {
+            avatar(Modifier.size(42.dp))
+            Column(Modifier.padding(start = 10.dp)) {
+                Text(name, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(subtitle, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        action()
+    }
+}
+
+internal typealias DetailPreview = @Composable (RemoteFile, Boolean, String, (android.graphics.Bitmap) -> Unit) -> Unit
+
+private val RemoteDetailPreview: DetailPreview = { file, _, label, decoded ->
+    PreviewImage(file, Modifier.fillMaxSize(), label, onBitmap = decoded)
+}
+
+@Composable
+internal fun DetailMediaLayout(post: Post, onImage: (Int) -> Unit, onVideo: (Int) -> Unit, header: LazyListScope.() -> Unit = {}) {
+    DetailMediaLayout(post.images, post.videos, onImage, onVideo, header = header)
+}
+
 /** Shared collapsing header, sticky media tabs and independently saved lazy grids. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun DetailMediaLayout(post: Post, onImage: (Int) -> Unit, onVideo: (Int) -> Unit,
-    modifier: Modifier = Modifier, onVideoOrigin: ((Int, Rect, android.graphics.Bitmap?) -> Unit)? = null, onMediaPageChanged: (Int) -> Unit = {}, outerState: LazyListState? = null,onVideoTabBounds:(Rect)->Unit={}, header: LazyListScope.() -> Unit = {}) {
-    val pager = rememberPagerState(initialPage = if (post.images.isEmpty() && post.videos.isNotEmpty()) 1 else 0, pageCount = { 2 })
-    LaunchedEffect(pager.currentPage) { onMediaPageChanged(pager.currentPage) }
-    val outer = outerState ?: rememberLazyListState()
+internal fun DetailMediaLayout(images: List<RemoteFile>, videos: List<RemoteFile>, onImage: (Int) -> Unit, onVideo: (Int) -> Unit,
+    modifier: Modifier = Modifier, onVideoOrigin: ((Int, Rect, android.graphics.Bitmap?) -> Unit)? = null,
+    onVideoTabBounds:(Rect)->Unit={}, preview: DetailPreview = RemoteDetailPreview, header: LazyListScope.() -> Unit = {}) {
+    val pager = rememberPagerState(initialPage = if (images.isEmpty() && videos.isNotEmpty()) 1 else 0, pageCount = { 2 })
+    val outer = rememberLazyListState()
     val collapseHeader = remember(outer) { object : NestedScrollConnection {
         override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset =
             if (available.y < 0) Offset(0f, -outer.dispatchRawDelta(-available.y)) else Offset.Zero
@@ -187,12 +243,12 @@ internal fun DetailMediaLayout(post: Post, onImage: (Int) -> Unit, onVideo: (Int
                     Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background), verticalAlignment = Alignment.CenterVertically) {
                         PagerTabStrip(listOf("图片", "视频"), pager, tabWidth = 64.dp,onTabBounds={index,bounds -> if(index==1) onVideoTabBounds(bounds)})
                         Spacer(Modifier.weight(1f))
-                        Text(if (pager.currentPage == 0) "${post.images.size} 张" else "${post.videos.size} 个", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(if (pager.currentPage == 0) "${images.size} 张" else "${videos.size} 个", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
                 item(key = "media_pages") {
                     HorizontalPager(state = pager, modifier = Modifier.fillMaxWidth().height(pagerHeight).nestedScroll(collapseHeader).testTag("detail_media_pager"), key = { it }) { page ->
-                        val files = if (page == 0) post.images else post.videos
+                        val files = if (page == 0) images else videos
                         LazyVerticalGrid(GridCells.Fixed(3), state = rememberLazyGridState(), modifier = Modifier.fillMaxSize().testTag("detail_media_grid_$page"),
                             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                             itemsIndexed(files, key = { _, file -> file.path }) { index, file ->
@@ -200,7 +256,7 @@ internal fun DetailMediaLayout(post: Post, onImage: (Int) -> Unit, onVideo: (Int
                                 var bitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
                                 Column(Modifier.fillMaxWidth().clickable(interactionSource=remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication=null) { if (page == 0) onImage(index) else if(onVideoOrigin!=null) onVideoOrigin(index,bounds,bitmap) else onVideo(index) }, horizontalAlignment = Alignment.CenterHorizontally) {
                                     Box(Modifier.fillMaxWidth().aspectRatio(2f / 3).onGloballyPositioned { bounds=it.boundsInRoot() }.clip(RoundedCornerShape(3.dp))) {
-                                        PreviewImage(file, Modifier.fillMaxSize(), "${if (page == 0) "图片" else "视频"} ${index + 1}", onBitmap={bitmap=it})
+                                        preview(file, page == 1, "${if (page == 0) "图片" else "视频"} ${index + 1}") { bitmap = it }
                                         if (page == 1) Icon(Icons.Outlined.PlayCircle, null, Modifier.size(28.dp).align(Alignment.Center), tint = Color.White)
                                     }
                                     Text("${index + 1}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
@@ -233,9 +289,16 @@ private fun FoldedContent(html: String) {
             } }
         }
     }
-    ExpandableText(annotated,"detail_content",14.sp,22.sp,maxLines=2)
+    DetailBody(annotated)
 
 }
+
+@Composable
+internal fun DetailTitle(title: String) =
+    ExpandableText(AnnotatedString(title), "detail_title", 19.sp, 27.sp, FontWeight.SemiBold, selectablePreview = true)
+
+@Composable
+internal fun DetailBody(text: AnnotatedString) = ExpandableText(text, "detail_content", 14.sp, 22.sp, maxLines = 2)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun ExpandableText(text:AnnotatedString,tag:String,fontSize:TextUnit,lineHeight:TextUnit,weight:FontWeight?=null,selectablePreview:Boolean=false,maxLines:Int=1) {

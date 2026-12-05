@@ -21,7 +21,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -35,7 +35,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontWeight
+import pw.pawchive.data.RemoteFile
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -86,122 +86,101 @@ internal fun ComposeActivityButton(onClick: () -> Unit) {
 @Composable
 internal fun MyActivitiesScreen(
     app: AppViewModel, activities: List<LocalActivity>, back: () -> Unit,
-    open: (LocalActivity) -> Unit, compose: () -> Unit,
+    open: (LocalActivity) -> Unit, compose: () -> Unit, menu: @Composable (LocalActivity) -> Unit,
 ) {
+    val compact by app.compactFeed.collectAsStateWithLifecycle()
     Page("我的动态", back, actions = { ComposeActivityButton(compose) }) {
         if (activities.isEmpty()) StatusContent(false, "还没有发布动态")
         else LazyColumn(Modifier.fillMaxSize().testTag("my_activities")) {
             items(activities, key = { it.id }) { entry ->
-                LocalActivityCard(entry, app, compact = false) { open(entry) }
+                LocalActivityCard(entry, app, compact == true, { open(entry) }) { menu(entry) }
             }
         }
     }
 }
 
 @Composable
-private fun ActivityByline(app: AppViewModel, activity: LocalActivity, modifier: Modifier = Modifier) {
-    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-        UserProfileAvatar(app, Modifier.size(36.dp))
-        Column(Modifier.weight(1f)) {
-            Text("本地动态", fontSize = 14.sp, fontWeight = FontWeight.Medium)
-            Text(displayTime(activity.created), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
+internal fun LocalActivityCard(
+    activity: LocalActivity, app: AppViewModel, compact: Boolean, open: () -> Unit,
+    menu: @Composable () -> Unit,
+) {
+    val post = remember(activity.id, activity.title, activity.body) {
+        Post(activity.id, "", "local", activity.title.ifBlank { activity.body.trim() })
     }
+    val cover = remember(activity.media) { activity.media.firstOrNull { !it.isVideo } ?: activity.media.firstOrNull() }
+    val coverModel = if (cover?.isVideo == true) rememberLocalVideoPreview(cover.uri, cover.bytes)?.frame
+        else cover?.uri?.let(Uri::parse)
+    val sideCover: (@Composable (Modifier) -> Unit)? = if (coverModel != null) {
+        { modifier -> AsyncImage(coverModel, "作品封面", modifier, contentScale = ContentScale.Crop) }
+    } else null
+    FeedWorkCard(post, "本地动态", displayTime(activity.created), compact, open,
+        coverKey = cover?.uri, coverModel = coverModel, avatar = { UserProfileAvatar(app, it) },
+        sideCover = sideCover, menu = menu)
 }
 
 @Composable
-internal fun LocalActivityCard(activity: LocalActivity, app: AppViewModel, compact: Boolean, open: () -> Unit) {
-    Column(Modifier.fillMaxWidth().clickable(onClick = open).padding(14.dp)) {
-        ActivityByline(app, activity, Modifier.fillMaxWidth())
-        if (compact && activity.media.isNotEmpty()) {
-            Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                ActivityMediaTile(activity.media.first(), Modifier.width(112.dp).aspectRatio(16f / 10f))
-                ActivitySummary(activity, Modifier.weight(1f), 2)
-            }
-        } else {
-            ActivitySummary(activity, Modifier.padding(top = 9.dp), 3)
-            if (activity.media.isNotEmpty()) {
-                Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    activity.media.take(3).forEachIndexed { index, media ->
-                        ActivityMediaTile(media, Modifier.weight(1f).aspectRatio(if (activity.media.size == 1) 1.6f else 1f)) {
-                            if (index == 2 && activity.media.size > 3) {
-                                Text("+${activity.media.size - 3}", Modifier.align(Alignment.BottomEnd)
-                                    .padding(6.dp).background(Color.Black.copy(alpha = .6f), CircleShape).padding(horizontal = 7.dp),
-                                    fontSize = 12.sp, color = Color.White)
-                            }
-                        }
-                    }
-                    if (activity.media.size == 2) Spacer(Modifier.weight(1f))
+internal fun LocalActivityDetail(
+    app: AppViewModel, activity: LocalActivity?, back: () -> Unit, author: (Creator) -> Unit,
+    openImage: (LocalActivityMedia) -> Unit, menu: @Composable () -> Unit,
+) {
+    if (activity == null) {
+        Page("作品详情", back) { StatusContent(false, "动态暂不可用") }
+        return
+    }
+    val post = remember(activity.id, activity.title) { Post(activity.id, "", "local", activity.title.ifBlank { "本地动态" }) }
+    val images = remember(activity.media) { activity.media.filterNot { it.isVideo } }
+    val videos = remember(activity.media) { activity.media.filter { it.isVideo } }
+    val imageFiles = remember(images) { images.map { RemoteFile(it.name, it.uri) } }
+    val videoFiles = remember(videos) { videos.map { RemoteFile(it.name, it.uri) } }
+    val videoByUri = remember(videos) { videos.associateBy { it.uri } }
+    val viewImage: (Int) -> Unit = { page -> images.getOrNull(page)?.let(openImage) }
+    WorkDetail(post, imageFiles, videoFiles, back, viewImage, {}, back, { it.path }, privateMedia = true,
+        preview = { file, video, label, decoded ->
+            if (video) {
+                val media = videoByUri[file.path]
+                val frame = rememberLocalVideoPreview(file.path, media?.bytes ?: 0)?.frame
+                if (frame != null) {
+                    SideEffect { decoded(frame) }
+                    Image(remember(frame) { frame.asImageBitmap() }, label, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                 }
+            } else AsyncImage(Uri.parse(file.path), label, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+        },
+        info = {
+            DetailTitle(post.title)
+            DetailByline("本地动态", displayTime(activity.created), avatar = { UserProfileAvatar(app, it) })
+            activity.creator?.let { creator ->
+                Text("关联作者 · " + creator.name.ifBlank { creator.id },
+                    Modifier.quietClick { author(creator) }, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
             }
-        }
-    }
-    HorizontalDivider(thickness = if (compact) 1.dp else 7.dp, color = MaterialTheme.colorScheme.surfaceVariant)
+            if (activity.body.isNotBlank()) DetailBody(AnnotatedString(activity.body))
+        },
+        toolbarActions = { menu() })
 }
 
 @Composable
-private fun ActivitySummary(activity: LocalActivity, modifier: Modifier, lines: Int) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        if (activity.title.isNotBlank()) Text(activity.title, fontSize = 16.sp, maxLines = 2,
-            overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
-        if (activity.body.isNotBlank()) Text(activity.body, fontSize = 14.sp, maxLines = lines, overflow = TextOverflow.Ellipsis)
-        activity.creator?.let { Text(it.name.ifBlank { it.id }, fontSize = 12.sp, maxLines = 1,
-            overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-    }
-}
-
-@Composable
-internal fun LocalActivityScreen(
-    app: AppViewModel, store: LocalActivityStore, owner: String, activity: LocalActivity?,
-    back: () -> Unit, edit: () -> Unit, author: (Creator) -> Unit, open: (LocalActivityMedia) -> Unit,
+internal fun LocalActivityMenu(
+    app: AppViewModel, store: LocalActivityStore, owner: String, id: String,
+    edit: () -> Unit, afterDelete: () -> Unit = {},
 ) {
     var menu by remember { mutableStateOf(false) }
     var confirm by rememberSaveable { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    Page("动态详情", back, actions = {
-        if (activity != null) Box {
-            IconButton({ menu = true }, enabled = !deleting) { Icon(Icons.Outlined.MoreVert, "管理动态") }
-            DropdownMenu(menu, { menu = false }) {
-                DropdownMenuItem(text = { Text("编辑") }, onClick = { menu = false; edit() })
-                DropdownMenuItem(text = { Text("删除") }, onClick = { menu = false; confirm = true })
-            }
-        }
-    }) {
-        if (activity == null) StatusContent(false, "动态暂不可用")
-        else LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            item {
-                ActivityByline(app, activity, Modifier.fillMaxWidth())
-                SelectionContainer {
-                    Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        if (activity.title.isNotBlank()) Text(activity.title, style = MaterialTheme.typography.titleLarge)
-                        if (activity.body.isNotBlank()) Text(activity.body, style = MaterialTheme.typography.bodyLarge)
-                    }
-                }
-                activity.creator?.let { creator ->
-                    TextButton(onClick = { author(creator) }) { Text("关联作者 · ${creator.name.ifBlank { creator.id }}") }
-                }
-            }
-            items(activity.media.chunked(3), key = { it.first().uri }) { row ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    row.forEach { media ->
-                        ActivityMediaTile(media, Modifier.weight(1f).aspectRatio(1f).clickable(
-                            role = Role.Button, onClickLabel = if (media.isVideo) "播放视频" else "查看图片",
-                        ) { open(media) })
-                    }
-                    repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
-                }
-            }
+    Box {
+        IconButton({ menu = true }, enabled = !deleting) { Icon(Icons.Outlined.MoreVert, "管理动态") }
+        DropdownMenu(menu, { menu = false }) {
+            DropdownMenuItem(text = { Text("编辑") }, onClick = { menu = false; edit() })
+            DropdownMenuItem(text = { Text("删除") }, onClick = { menu = false; confirm = true })
         }
     }
-    if (confirm && activity != null) PawConfirmationDialog("删除这条动态？", "删除", { confirm = false }, {
+    if (confirm) PawConfirmationDialog("删除这条动态？", "删除", { confirm = false }, {
         confirm = false
         deleting = true
         scope.launch {
             try {
-                val clean = store.delete(owner, activity.id)
+                val clean = store.delete(owner, id)
                 app.messages.tryEmit(if (clean) "动态已删除" else "动态已删除，部分副本稍后再清理")
-                back()
+                afterDelete()
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 app.messages.tryEmit("删除失败，请重试")

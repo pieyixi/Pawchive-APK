@@ -78,7 +78,7 @@ private fun Modifier.semanticsLabel(label: String) = this.then(Modifier.semantic
 
 @Composable
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: () -> Unit, modifier: Modifier = Modifier, mediaUri: String = file.original, onLater: () -> Unit = {}, onDownload: () -> Unit = {}, sourceLink: String = file.original, onPreviewBack: () -> Unit = onBack, onPlaybackRequested: (Boolean) -> Unit = {}, suspended: Boolean = false, onCaptureReady: ((()->android.graphics.Bitmap?)?)->Unit = {}, previewBitmap:android.graphics.Bitmap?=null, localPlayback: Boolean = false) {
+fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: () -> Unit, modifier: Modifier = Modifier, mediaUri: String = file.original, onLater: () -> Unit = {}, onDownload: () -> Unit = {}, sourceLink: String = file.original, onPreviewBack: () -> Unit = onBack, onPlaybackRequested: (Boolean) -> Unit = {}, suspended: Boolean = false, onCaptureReady: ((()->android.graphics.Bitmap?)?)->Unit = {}, previewBitmap:android.graphics.Bitmap?=null, localPlayback: Boolean = false, privateMedia: Boolean = localPlayback) {
     val context=LocalContext.current
     val clipboard=LocalClipboardManager.current
     val activity=context.activity()
@@ -284,7 +284,7 @@ fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: 
             } }
             if(!firstFrame) {
                 if(previewBitmap!=null) Image(previewBitmap.asImageBitmap(),null,Modifier.fillMaxSize(),contentScale=androidx.compose.ui.layout.ContentScale.Fit)
-                else if (!localPlayback) PreviewImage(file,Modifier.fillMaxSize(),background=Color.Black)
+                else if (!privateMedia) PreviewImage(file,Modifier.fillMaxSize(),background=Color.Black)
             }
             if(!requested) Box(Modifier.size(72.dp).align(Alignment.Center).background(Color.Black.copy(alpha=.35f),androidx.compose.foundation.shape.CircleShape).semanticsLabel("开始播放").clickable { requested=true;interaction++ },contentAlignment=Alignment.Center) { VideoGlyph("play",Modifier.size(32.dp)) }
             if(buffering && !scrubbing && !adjustmentVisible) CircularProgressIndicator(Modifier.size(28.dp).align(Alignment.Center),color=VideoPink,strokeWidth=2.dp)
@@ -376,7 +376,7 @@ fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: 
             if(panel!=null) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.CenterEnd) {
                 VideoMenus(panel,full,speed,loop,{panel=null;interaction++},{rate -> speed=rate;player?.setPlaybackSpeed(rate)},
                     {enabled -> loop=enabled;player?.repeatMode=if(enabled) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF},
-                    onLater,onDownload,{clipboard.setText(androidx.compose.ui.text.AnnotatedString(sourceLink))}, localPlayback)
+                    onLater,onDownload,{clipboard.setText(androidx.compose.ui.text.AnnotatedString(sourceLink))}, privateMedia)
             }
         }
     } }

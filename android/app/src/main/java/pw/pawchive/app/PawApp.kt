@@ -155,7 +155,12 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
                     FeedScreen(app, { latestOpen(AuthorKey(it.service, it.id)) },
                         { latestOpen(PostKey(it.service, it.user, it.id)) }, latestActivities,
                         onCompose = { if (!latestAccount.restoring) latestOpen(EditActivityKey(latestAccount.owner, newLocalActivityId())) },
-                        onLocalActivity = { latestOpen(LocalActivityKey(latestAccount.owner, it.id)) })
+                        onLocalActivity = { latestOpen(LocalActivityKey(latestAccount.owner, it.id)) },
+                        localMenu = { entry ->
+                            val owner = latestAccount.owner
+                            LocalActivityMenu(app, activityStore, owner, entry.id,
+                                edit = { latestOpen(EditActivityKey(owner, entry.id, editing = true)) })
+                        })
                 }
             }
             entry<MineKey> {
@@ -167,17 +172,21 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
                 val entries = latestActivities.takeIf { key.owner == latestAccount.owner }.orEmpty()
                 MyActivitiesScreen(app, entries, { latestBack() },
                     { latestOpen(LocalActivityKey(key.owner, it.id)) },
-                    { latestOpen(EditActivityKey(key.owner, newLocalActivityId())) })
+                    { latestOpen(EditActivityKey(key.owner, newLocalActivityId())) }) { entry ->
+                    LocalActivityMenu(app, activityStore, key.owner, entry.id,
+                        edit = { latestOpen(EditActivityKey(key.owner, entry.id, editing = true)) })
+                }
             }
             entry<LocalActivityKey> { key ->
                 val activity = latestActivities.firstOrNull { key.owner == latestAccount.owner && it.id == key.id }
-                LocalActivityScreen(app, activityStore, key.owner, activity, { latestBack() },
-                    { latestOpen(EditActivityKey(key.owner, key.id, editing = true)) },
+                LocalActivityDetail(app, activity, { latestBack() },
                     { creator -> latestOpen(AuthorKey(creator.service, creator.id)) },
                     { media ->
-                        if (media.isVideo) latestOpen(LocalActivityVideoKey(key.owner, key.id, media.uri))
-                        else context.startActivity(ReaderActivity.localActivityIntent(context, key.owner, key.id, media.uri))
-                    })
+                        context.startActivity(ReaderActivity.localActivityIntent(context, key.owner, key.id, media.uri))
+                    }) {
+                    LocalActivityMenu(app, activityStore, key.owner, key.id,
+                        edit = { latestOpen(EditActivityKey(key.owner, key.id, editing = true)) }, afterDelete = { latestBack() })
+                }
             }
             entry<EditActivityKey> { key ->
                 val activity = latestActivities.firstOrNull { key.owner == latestAccount.owner && it.id == key.id }
