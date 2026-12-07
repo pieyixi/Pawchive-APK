@@ -5,10 +5,13 @@ import android.os.Build
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -68,16 +71,38 @@ suspend fun loadArtworkPreview(context: Context, thumbnail: String?, file: Remot
 }
 
 @Composable
-fun PreviewImage(file: RemoteFile?, modifier: Modifier = Modifier, description: String? = null, scale: ContentScale = ContentScale.Fit, background: Color = MaterialTheme.colorScheme.background, onBitmap: (android.graphics.Bitmap)->Unit = {}) {
+fun VideoCoverPlaceholder(modifier: Modifier = Modifier) {
+    val brush = remember { Brush.linearGradient(listOf(Color(0xFF303038), Color(0xFF16161A))) }
+    Box(modifier.background(brush)) {
+        Icon(Icons.Outlined.Videocam, null, Modifier.align(Alignment.BottomStart).padding(6.dp).size(17.dp),
+            tint = Color.White.copy(alpha = .55f))
+    }
+}
+
+@Composable
+fun PreviewImage(file: RemoteFile?, modifier: Modifier = Modifier, description: String? = null, scale: ContentScale = ContentScale.Fit, background: Color = MaterialTheme.colorScheme.background, videoPlaceholder: Boolean = true, onBitmap: (android.graphics.Bitmap)->Unit = {}) {
     var failed by remember(file?.path) { mutableStateOf(false) }
+    var coverReady by remember(file) { mutableStateOf(false) }
     val context = LocalContext.current
     val frame by produceState<java.io.File?>(null, file?.path, failed) {
         if (failed && file?.isVideo == true) value = firstVideoFrame(context.applicationContext, file)
     }
     Box(modifier.background(background), contentAlignment = Alignment.Center) {
-        if (file == null || failed && frame == null) Text(if (file == null) "暂无封面" else if (file.isVideo) "视频" else "预览暂不可用", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
-        if (frame != null) AsyncImage(model = frame, contentDescription = description, modifier = Modifier.fillMaxSize(), contentScale = scale,onSuccess={(it.result.image as? coil3.BitmapImage)?.bitmap?.let(onBitmap)})
-        else if (file != null) AsyncImage(model = file.thumbnail, contentDescription = description, modifier = Modifier.fillMaxSize(), contentScale = scale, onError = { failed = true }, onSuccess = { failed = false;(it.result.image as? coil3.BitmapImage)?.bitmap?.let(onBitmap) })
+        if (file?.isVideo == true) {
+            if (videoPlaceholder && !coverReady) VideoCoverPlaceholder(Modifier.matchParentSize())
+        } else if (file == null || failed) {
+            Text(if (file == null) "暂无封面" else "预览暂不可用", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+        }
+        if (file != null) {
+            AsyncImage(model = frame ?: file.thumbnail, contentDescription = description,
+                modifier = Modifier.fillMaxSize(), contentScale = scale,
+                onError = { coverReady = false; if (frame == null) failed = true },
+                onSuccess = {
+                    coverReady = true
+                    if (frame == null) failed = false
+                    (it.result.image as? coil3.BitmapImage)?.bitmap?.let(onBitmap)
+                })
+        }
     }
 }
 

@@ -7,6 +7,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -22,12 +24,29 @@ private fun rateText(rate:Float)=when(rate) { 2f->"2.0";1f->"1.0";.5f->"0.5";els
     }
 }
 
-/** Three separate surfaces measured on Bilibili: portrait sheet, landscape more, speed rail. */
+/** Bottom sheets in portrait, side panels in landscape. */
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable internal fun VideoMenus(panel:String?,full:Boolean,speed:Float,loop:Boolean,dismiss:()->Unit,selectRate:(Float)->Unit,selectLoop:(Boolean)->Unit,onLater:()->Unit,onDownload:()->Unit,onCopy:()->Unit,localPlayback:Boolean=false) {
+@Composable internal fun VideoMenus(panel:String?,wide:Boolean,speed:Float,loop:Boolean,dismiss:()->Unit,selectRate:(Float)->Unit,selectLoop:(Boolean)->Unit,onLater:()->Unit,onDownload:()->Unit,onCopy:()->Unit,localPlayback:Boolean=false) {
     if(panel==null)return
-    if(!full) {
-        ModalBottomSheet(onDismissRequest=dismiss,containerColor=Color(0xFFF6F7F9),contentColor=Color(0xFF18191C),shape=RoundedCornerShape(topStart=12.dp,topEnd=12.dp)) {
+    if(!wide) {
+        ModalBottomSheet(onDismissRequest=dismiss, sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true),
+            containerColor=Color(0xFFF6F7F9),contentColor=Color(0xFF18191C),shape=RoundedCornerShape(topStart=12.dp,topEnd=12.dp)) {
+            if (panel == "speed") {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 16.dp).testTag("portrait_speed_sheet"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("播放倍速", Modifier.padding(bottom = 4.dp), fontSize = 16.sp)
+                    rates.reversed().chunked(3).forEach { row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            row.forEach { rate ->
+                                PlainOption(rateText(rate) + "X", speed == rate, Color(0xFF18191C),
+                                    { selectRate(rate); dismiss() },
+                                    Modifier.weight(1f).height(48.dp).clip(RoundedCornerShape(8.dp)).background(Color.White))
+                            }
+                        }
+                    }
+                }
+                return@ModalBottomSheet
+            }
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal=16.dp).padding(bottom=24.dp),verticalArrangement=Arrangement.spacedBy(16.dp)) {
                 if (!localPlayback) Row(Modifier.fillMaxWidth().height(80.dp),horizontalArrangement=Arrangement.spacedBy(16.dp)) {
                     Column(Modifier.width(64.dp).clickable {onCopy();dismiss()},horizontalAlignment=Alignment.CenterHorizontally) { Box(Modifier.size(44.dp).background(Color(0xFFF3F3F3),RoundedCornerShape(22.dp)),contentAlignment=Alignment.Center) {VideoGlyph("copy",Modifier.size(22.dp),Color(0xFF757575))};Text("复制链接",Modifier.padding(top=8.dp),fontSize=12.sp,color=Color(0xFF9499A0)) }

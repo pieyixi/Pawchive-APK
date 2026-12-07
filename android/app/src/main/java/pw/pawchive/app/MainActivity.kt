@@ -42,7 +42,9 @@ class MainActivity : ComponentActivity() {
             val loaded = appearance ?: return@setContent
             val dark = loaded.dark ?: isSystemInDarkTheme()
             SideEffect { appearanceWindow.apply(dark, loaded.dark) }
-            PawTheme(dark) { PawApp(container, dark, incoming) { incoming = null } }
+            PawTheme(dark) {
+                PawApp(container, dark, incoming, onVideoStatusBarChanged = appearanceWindow::setVideoStatusBar) { incoming = null }
+            }
         }
     }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); incoming = intent.dataString }

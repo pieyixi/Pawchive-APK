@@ -3,6 +3,8 @@ package pw.pawchive.app
 import android.content.res.Configuration
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.*
@@ -61,6 +63,103 @@ class VideoPlayerDeviceTest {
             compose.waitUntil(10000) { activity.resources.configuration.orientation==Configuration.ORIENTATION_PORTRAIT }
             compose.onNodeWithContentDescription("全屏").assertExists()
             compose.onNodeWithText("00:10/00:20").assertExists()
+        } finally { fixture.delete() }
+    }
+    @Test fun portraitFullscreenUsesBottomSheetsAndReturnsToTheSamePlayer() {
+        val activity = compose.activity
+        val fixture = File(activity.cacheDir, "portrait-video-test.mp4")
+        val bytes = runCatching {
+            InstrumentationRegistry.getInstrumentation().context.assets.open("portrait-video-fixture.mp4").use { it.readBytes() }
+        }.getOrNull()
+        Assume.assumeTrue("Generate local portrait video fixture first", bytes != null)
+        fixture.writeBytes(bytes!!)
+        try {
+            compose.runOnUiThread {
+                activity.setContent {
+                    PawTheme(false) {
+                        Box(Modifier.fillMaxWidth().height(221.dp)) {
+                            ReferenceVideo(RemoteFile("fixture.mp4", "/fixture.mp4"), "Portrait fixture",
+                                {}, {}, Modifier.fillMaxSize(), mediaUri = fixture.toURI().toString(), privateMedia = true,
+                                sourceLink = "")
+                        }
+                    }
+                }
+            }
+            compose.onNodeWithContentDescription("开始播放").performClick()
+            compose.waitUntil(15000) { compose.onAllNodesWithContentDescription("暂停").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithContentDescription("暂停").performClick()
+            compose.onNodeWithContentDescription("全屏").performClick()
+            compose.onNodeWithContentDescription("退出全屏").assertIsDisplayed()
+            assertEquals(Configuration.ORIENTATION_PORTRAIT, activity.resources.configuration.orientation)
+            compose.onNodeWithText("倍速").performClick()
+            compose.onNodeWithTag("portrait_speed_sheet").assertIsDisplayed()
+            compose.onNodeWithText("1.25X").performClick()
+            compose.onNodeWithContentDescription("播放设置").performClick()
+            compose.onNodeWithText("循环播放").assertIsDisplayed()
+            compose.onNodeWithText("下载文件").assertDoesNotExist()
+            Espresso.pressBack()
+            compose.onNodeWithContentDescription("退出全屏").performClick()
+            compose.onNodeWithContentDescription("播放").assertIsDisplayed()
+            compose.onNodeWithContentDescription("全屏").assertIsDisplayed()
+        } finally { fixture.delete() }
+    }
+    @Test fun downloadedLandscapeVideoNavigatesAwayBeforeRestoringPortrait() {
+        val activity = compose.activity
+        val fixture = File(activity.cacheDir, "downloaded-landscape-test.mp4")
+        val bytes = runCatching {
+            InstrumentationRegistry.getInstrumentation().context.assets.open("video-fixture.mp4").use { it.readBytes() }
+        }.getOrNull()
+        Assume.assumeTrue("Generate local landscape video fixture first", bytes != null)
+        fixture.writeBytes(bytes!!)
+        var exitOrientation = Configuration.ORIENTATION_UNDEFINED
+        try {
+            compose.runOnUiThread {
+                activity.setContent {
+                    PawTheme(false) {
+                        var open by remember { mutableStateOf(true) }
+                        if (open) ReferenceVideo(RemoteFile("fixture.mp4", "/fixture.mp4"), "Landscape fixture", {
+                            exitOrientation = activity.resources.configuration.orientation
+                            open = false
+                        }, {}, Modifier.fillMaxSize(), mediaUri = fixture.toURI().toString(), sourceLink = "", localPlayback = true)
+                        else Text("下载文件列表")
+                    }
+                }
+            }
+            compose.waitUntil(10000) { activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE }
+            compose.onNodeWithContentDescription("退出全屏").performClick()
+            compose.onNodeWithText("下载文件列表").assertIsDisplayed()
+            assertEquals(Configuration.ORIENTATION_LANDSCAPE, exitOrientation)
+            compose.waitUntil(10000) { activity.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT }
+            compose.onNodeWithTag("video_surface").assertDoesNotExist()
+        } finally { fixture.delete() }
+    }
+    @Test fun oversizedVideoShowsTheDecoderFallbackWhenTheDeviceCannotPlayIt() {
+        val activity = compose.activity
+        val fixture = File(activity.cacheDir, "oversized-video-test.mp4")
+        val bytes = runCatching {
+            InstrumentationRegistry.getInstrumentation().context.assets.open("oversized-video-fixture.mp4").use { it.readBytes() }
+        }.getOrNull()
+        Assume.assumeTrue("Generate local oversized video fixture first", bytes != null)
+        fixture.writeBytes(bytes!!)
+        try {
+            compose.runOnUiThread {
+                activity.setContent {
+                    PawTheme(false) {
+                        ReferenceVideo(RemoteFile("fixture.mp4", "/fixture.mp4"), "Oversized fixture", {}, {},
+                            Modifier.fillMaxSize(), mediaUri = fixture.toURI().toString(), privateMedia = true, sourceLink = "")
+                    }
+                }
+            }
+            compose.onNodeWithContentDescription("开始播放").performClick()
+            val fallback = hasText("用其他播放器打开")
+            val playing = hasContentDescription("暂停")
+            compose.waitUntil(15000) { compose.onAllNodes(fallback or playing).fetchSemanticsNodes().isNotEmpty() }
+            if (compose.onAllNodes(fallback).fetchSemanticsNodes().isNotEmpty()) {
+                compose.onNode(fallback).assertIsDisplayed()
+                compose.onNodeWithText("解码", substring = true).assertIsDisplayed()
+            } else {
+                compose.onNode(playing).assertIsDisplayed()
+            }
         } finally { fixture.delete() }
     }
     @Test fun remoteVideoFirstFrameIsCached(): Unit = runBlocking {

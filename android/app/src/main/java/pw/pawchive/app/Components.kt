@@ -68,14 +68,18 @@ fun Page(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
-            Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(end = 16.dp).testTag("page_title"))
-            actions()
-        }
-        if (showToolbarDivider) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        PageToolbar(title, onBack, showToolbarDivider, actions)
         content()
     }
+}
+@Composable
+internal fun PageToolbar(title: String, onBack: () -> Unit, showDivider: Boolean, actions: @Composable RowScope.() -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
+        Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(end = 16.dp).testTag("page_title"))
+        actions()
+    }
+    if (showDivider) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 }
 @Composable
 fun StatusContent(loading: Boolean, message: String? = null, retry: (() -> Unit)? = null) {

@@ -1,15 +1,20 @@
 package pw.pawchive.media
 
 import android.app.Activity
+import android.content.ClipData
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.net.Uri
 import android.provider.Settings
 import android.view.TextureView
 import android.view.Window
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
@@ -24,6 +29,8 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.viewinterop.AndroidView
@@ -31,11 +38,20 @@ import androidx.compose.ui.window.*
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.*
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.*
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlaybackException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import pw.pawchive.data.RemoteFile
 
 private fun Context.activity(): Activity? = when(this) { is Activity -> this; is ContextWrapper -> baseContext.activity(); else -> null }
@@ -76,13 +92,20 @@ private fun time(ms: Long): String { val s = ms.coerceAtLeast(0) / 1000; return 
 }
 private fun Modifier.semanticsLabel(label: String) = this.then(Modifier.semantics { contentDescription = label })
 
+/** The activity paints the status-bar area while any of its video players is visible. */
+val LocalVideoStatusBarRequests = staticCompositionLocalOf<MutableIntState?> { null }
+
 @Composable
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: () -> Unit, modifier: Modifier = Modifier, mediaUri: String = file.original, onLater: () -> Unit = {}, onDownload: () -> Unit = {}, sourceLink: String = file.original, onPreviewBack: () -> Unit = onBack, onPlaybackRequested: (Boolean) -> Unit = {}, suspended: Boolean = false, onCaptureReady: ((()->android.graphics.Bitmap?)?)->Unit = {}, previewBitmap:android.graphics.Bitmap?=null, localPlayback: Boolean = false, privateMedia: Boolean = localPlayback) {
+fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: () -> Unit, modifier: Modifier = Modifier, mediaUri: String = file.original, onLater: () -> Unit = {}, onDownload: () -> Unit = {}, sourceLink: String = file.original, onPreviewBack: () -> Unit = onBack, onPlaybackRequested: (Boolean) -> Unit = {}, suspended: Boolean = false, onCaptureReady: ((()->android.graphics.Bitmap?)?)->Unit = {}, previewBitmap:android.graphics.Bitmap?=null, localPlayback: Boolean = false, privateMedia: Boolean = localPlayback, initialDisplayRatio: Float = 0f, startPlaying: Boolean = localPlayback, fullscreenInPlace: MutableState<Boolean>? = null) {
     val context=LocalContext.current
     val clipboard=LocalClipboardManager.current
     val activity=context.activity()
-    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val statusBarRequests = LocalVideoStatusBarRequests.current
+    DisposableEffect(statusBarRequests) {
+        if (statusBarRequests != null) statusBarRequests.intValue++
+        onDispose { if (statusBarRequests != null) statusBarRequests.intValue-- }
+    }
     val audio = remember(context) { context.getSystemService(android.media.AudioManager::class.java) }
     val stream = android.media.AudioManager.STREAM_MUSIC
     var volumeStart by remember { mutableIntStateOf(0) }
@@ -100,23 +123,68 @@ fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: 
         else if (!adjustmentDragging && adjustmentVisible) { delay(600); adjustmentVisible = false }
     }
     val lifecycle=LocalLifecycleOwner.current.lifecycle
-    var requested by rememberSaveable(file.path) { mutableStateOf(localPlayback) }
-    var full by rememberSaveable { mutableStateOf(localPlayback) }
+    var requested by rememberSaveable(file.path) { mutableStateOf(startPlaying) }
+    val dialogFullscreen = rememberSaveable(file.path, mediaUri) { mutableStateOf(localPlayback) }
+    var full by (fullscreenInPlace ?: dialogFullscreen)
+    var fullscreenLandscape by rememberSaveable(file.path, mediaUri) {
+        mutableStateOf(initialDisplayRatio.takeIf { localPlayback && it > 0f }?.let(::useLandscapeFullscreen))
+    }
+    var exitingPlayer by remember { mutableStateOf(false) }
+    val orientation by rememberUpdatedState(LocalConfiguration.current.orientation)
     fun leaveFullscreen() {
-        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        if (localPlayback) onBack() else full = false
+        if (!full || exitingPlayer) return
+        if (localPlayback) {
+            exitingPlayer = true
+            onBack()
+        } else if (fullscreenInPlace != null && activity != null &&
+            fullscreenLandscape == true && orientation == Configuration.ORIENTATION_LANDSCAPE) {
+            exitingPlayer = true
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        } else full = false
+    }
+    LaunchedEffect(exitingPlayer) {
+        if (exitingPlayer && fullscreenInPlace != null) {
+            // Keep the existing surface on screen until the portrait layout can take over.
+            withTimeoutOrNull(750) { snapshotFlow { orientation }.first { it == Configuration.ORIENTATION_PORTRAIT } }
+            full = false
+            exitingPlayer = false
+        }
     }
     var position by rememberSaveable(file.path) { mutableLongStateOf(0) }
     var playing by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var error by remember(mediaUri) { mutableStateOf<VideoFailure?>(null) }
+    var externalFailed by remember(mediaUri) { mutableStateOf(false) }
     var controls by remember { mutableStateOf(true) }
     var interaction by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
+    var zoom by rememberSaveable(file.path, mediaUri) { mutableFloatStateOf(1f) }
+    var videoOffset by remember(file.path, mediaUri) { mutableStateOf(Offset.Zero) }
+    var resetZoomJob by remember { mutableStateOf<Job?>(null) }
+    LaunchedEffect(full) {
+        if (!full) {
+            resetZoomJob?.cancel()
+            zoom = 1f
+            videoOffset = Offset.Zero
+        }
+    }
+    fun resetZoom() {
+        resetZoomJob?.cancel()
+        resetZoomJob = scope.launch {
+            val fromZoom = zoom
+            val fromOffset = videoOffset
+            animate(0f, 1f, animationSpec = tween(180)) { progress, _ ->
+                zoom = 1f + (fromZoom - 1f) * (1f - progress)
+                videoOffset = fromOffset * (1f - progress)
+            }
+        }
+    }
     var panel by remember { mutableStateOf<String?>(null) }
     var loop by rememberSaveable { mutableStateOf(false) }
 
     var speed by rememberSaveable { mutableFloatStateOf(1f) }
     val activePlayer = remember(file.path, requested) {
-        if (requested) ExoPlayer.Builder(context.applicationContext).build().apply {
+        if (requested) ExoPlayer.Builder(context.applicationContext,
+            DefaultRenderersFactory(context.applicationContext).setEnableDecoderFallback(true)).build().apply {
             setAudioAttributes(AudioAttributes.DEFAULT, true)
             setHandleAudioBecomingNoisy(true)
             setPlaybackSpeed(speed)
@@ -124,6 +192,7 @@ fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: 
         } else null
     }
     val player by rememberUpdatedState(activePlayer)
+    val poster by rememberUpdatedState(previewBitmap)
     var texture by remember { mutableStateOf<TextureView?>(null) }
     DisposableEffect(player) {
         onCaptureReady { texture?.takeIf {it.isAvailable && it.width>0 && it.height>0}?.let {view ->
@@ -136,7 +205,23 @@ fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: 
     var duration by remember { mutableLongStateOf(0) }
     var buffered by remember { mutableLongStateOf(0) }
     var buffering by remember { mutableStateOf(false) }
-    var videoRatio by remember(file.path) { mutableFloatStateOf(16f / 9f) }
+    var videoRatio by rememberSaveable(file.path, mediaUri) { mutableFloatStateOf(initialDisplayRatio) }
+    var sourceVideoSize by remember(file.path, mediaUri) { mutableStateOf(IntSize.Zero) }
+    LaunchedEffect(initialDisplayRatio) {
+        if (videoRatio == 0f && initialDisplayRatio > 0f) videoRatio = initialDisplayRatio
+    }
+    fun enterFullscreen() {
+        fullscreenLandscape = if (fullscreenInPlace != null && videoRatio == 0f) null else useLandscapeFullscreen(videoRatio)
+        panel = null
+        full = true
+    }
+    LaunchedEffect(localPlayback, mediaUri, full) {
+        if ((localPlayback || fullscreenInPlace != null) && full && fullscreenLandscape == null) {
+            val measured = withContext(Dispatchers.IO) { localDisplayRatio(context, Uri.parse(mediaUri)) }
+            if (videoRatio == 0f) videoRatio = measured
+            fullscreenLandscape = useLandscapeFullscreen(videoRatio)
+        }
+    }
     var seekPreview by remember { mutableStateOf<Long?>(null) }
     var resumeAfterSeek by remember { mutableStateOf(false) }
     fun beginSeek(): Long? {
@@ -174,7 +259,17 @@ fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: 
             override fun onEvents(player: Player, events: Player.Events) { updateState() }
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (videoSize.width > 0 && videoSize.height > 0) {
-                    videoRatio = videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
+                    sourceVideoSize = IntSize(videoSize.width, videoSize.height)
+                    val ratio = displayVideoRatio(videoSize.width, videoSize.height, pixelRatio = videoSize.pixelWidthHeightRatio)
+                    if (ratio > 0f) videoRatio = ratio
+                }
+            }
+            override fun onTracksChanged(tracks: Tracks) {
+                if (videoRatio == 0f) {
+                    val group = tracks.groups.firstOrNull { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }
+                        ?: tracks.groups.firstOrNull { it.type == C.TRACK_TYPE_VIDEO }
+                    val format = player.videoFormat ?: group?.getTrackFormat(0) ?: return
+                    videoRatio = displayVideoRatio(format.width, format.height, format.rotationDegrees, format.pixelWidthHeightRatio)
                 }
             }
             override fun onRenderedFirstFrame() {
@@ -186,11 +281,21 @@ fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: 
             }
             override fun onPlayerError(e: PlaybackException) {
                 android.util.Log.w("PawVideo", "playbackError=${e.errorCode}")
-                error="播放失败，请重试"; controls=true
+                error = videoFailure(e)
+                externalFailed = false
+                controls = true
             }
         }
         player.addListener(listener)
-        val observer=LifecycleEventObserver { _,event -> if(event==Lifecycle.Event.ON_STOP) { resumeAfterSeek=false;seekPreview=null;position=player.currentPosition;player.pause() } }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP ||
+                (fullscreenInPlace != null && event == Lifecycle.Event.ON_PAUSE)) {
+                resumeAfterSeek = false
+                seekPreview = null
+                position = player.currentPosition
+                player.pause()
+            }
+        }
         lifecycle.addObserver(observer)
         onDispose { position=player.currentPosition;lifecycle.removeObserver(observer);player.removeListener(listener);player.release() }
     }
@@ -218,12 +323,23 @@ fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: 
     }
     LaunchedEffect(controls,playing,interaction,panel,seekPreview!=null) { if(controls && playing && panel==null && seekPreview==null) { delay(3500);controls=false } }
     DisposableEffect(playing) { if(playing) activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);onDispose { activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) } }
-    DisposableEffect(full) {
-        activity?.requestedOrientation=if(full) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        onDispose { if(full) activity?.requestedOrientation=ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
+    fun togglePlayback() {
+        val current = player
+        if (current == null) requested = true
+        else if (current.playWhenReady && current.playbackState != Player.STATE_ENDED) current.pause()
+        else {
+            if (current.playbackState == Player.STATE_ENDED) current.seekTo(0)
+            current.play()
+        }
+        interaction++
     }
-    BackHandler(full) { leaveFullscreen();controls=true }
+    val wideFullscreen = full && fullscreenLandscape == true
+    BackHandler(full) {
+        if (panel != null) { panel = null; interaction++ } else leaveFullscreen()
+        controls = true
+    }
     val content=remember { movableContentOf {
+        val wideControls = full && LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
         val view = LocalView.current
         val videoWindow = (view.parent as? DialogWindowProvider)?.window ?: activity?.window
         DisposableEffect(videoWindow, inactive) {
@@ -234,6 +350,7 @@ fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: 
         Box(Modifier.fillMaxSize().background(Color.Black).testTag("video_surface")
             .videoScrubInput(requested && duration>0 && panel==null, onStart={beginSeek()}, duration={duration},
                 onPreview={previewSeek(it)}, onFinish={endSeek(true)}, onCancel={endSeek(false)}, onTap={controls=!controls;interaction++},
+                onDoubleTap={ if (panel == null && !inactive && error == null) togglePlayback() },
                 onVerticalStart={ point, width ->
                     val left = point.x < width / 2f
                     val allowed = requested && !inactive && panel == null &&
@@ -273,18 +390,48 @@ fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: 
                         }
                     }
                 },
-                onVerticalEnd={ adjustmentDragging = false })) {
+                onVerticalEnd={ adjustmentDragging = false },
+                pinchEnabled = full && firstFrame && panel == null && !inactive,
+                onPinch = { factor, pan, center, viewport ->
+                    resetZoomJob?.cancel()
+                    val ratio = videoRatio.takeIf { it > 0f } ?: (16f / 9f)
+                    val width = minOf(viewport.width.toFloat(), viewport.height * ratio)
+                    val height = width / ratio
+                    val limit = videoZoomLimit(sourceVideoSize, width, height)
+                    val currentZoom = zoom.coerceAtMost(limit)
+                    val nextZoom = (currentZoom * factor).coerceIn(1f, limit)
+                    val pivot = center - Offset(viewport.width / 2f, viewport.height / 2f)
+                    val currentOffset = clampVideoOffset(videoOffset, width, height, viewport, currentZoom)
+                    val anchored = pivot + (currentOffset - pivot) * (nextZoom / currentZoom) + pan
+                    videoOffset = clampVideoOffset(anchored, width, height, viewport, nextZoom)
+                    zoom = nextZoom
+                    controls = true
+                    interaction++
+                })) {
             val scrubbing = seekPreview != null
             val shownPosition = seekPreview ?: position
             val quiet = Modifier.graphicsLayer { alpha = if(scrubbing) 0f else 1f }
-            player?.let { player -> BoxWithConstraints(Modifier.fillMaxSize()) {
-                val ratio = videoRatio
+            player?.let { player -> BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
+                val ratio = videoRatio.takeIf { it > 0f } ?: (16f / 9f)
                 val w=minOf(maxWidth,maxHeight*ratio)
-                AndroidView(factory={ TextureView(it).apply { texture=this;player.setVideoTextureView(this) } },modifier=Modifier.align(Alignment.Center).size(w,w/ratio),onRelease={if(texture===it) texture=null;player.clearVideoTextureView(it)})
+                val viewport = with(LocalDensity.current) { IntSize(maxWidth.roundToPx(), maxHeight.roundToPx()) }
+                AndroidView(factory={ TextureView(it).apply { texture=this;player.setVideoTextureView(this) } },
+                    modifier=Modifier.align(Alignment.Center).size(w,w/ratio).graphicsLayer {
+                        val scale = if (full) zoom.coerceAtMost(videoZoomLimit(sourceVideoSize, size.width, size.height)) else 1f
+                        scaleX = scale
+                        scaleY = scale
+                        val offset = if (full) clampVideoOffset(videoOffset, size.width, size.height, viewport, scale) else Offset.Zero
+                        translationX = offset.x
+                        translationY = offset.y
+                    },
+                    onRelease={if(texture===it) texture=null;player.clearVideoTextureView(it)})
             } }
             if(!firstFrame) {
-                if(previewBitmap!=null) Image(previewBitmap.asImageBitmap(),null,Modifier.fillMaxSize(),contentScale=androidx.compose.ui.layout.ContentScale.Fit)
-                else if (!privateMedia) PreviewImage(file,Modifier.fillMaxSize(),background=Color.Black)
+                val frame = poster
+                if(frame!=null) Image(remember(frame) { frame.asImageBitmap() },null,Modifier.fillMaxSize(),contentScale=androidx.compose.ui.layout.ContentScale.Fit)
+                else if (!privateMedia) PreviewImage(file, Modifier.fillMaxSize(), background = Color.Black,
+                    videoPlaceholder = !requested)
+                else if (!requested) VideoCoverPlaceholder(Modifier.fillMaxSize())
             }
             if(!requested) Box(Modifier.size(72.dp).align(Alignment.Center).background(Color.Black.copy(alpha=.35f),androidx.compose.foundation.shape.CircleShape).semanticsLabel("开始播放").clickable { requested=true;interaction++ },contentAlignment=Alignment.Center) { VideoGlyph("play",Modifier.size(32.dp)) }
             if(buffering && !scrubbing && !adjustmentVisible) CircularProgressIndicator(Modifier.size(28.dp).align(Alignment.Center),color=VideoPink,strokeWidth=2.dp)
@@ -296,22 +443,24 @@ fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: 
                     if(!full) Spacer(Modifier.weight(1f))
                     GlyphButton("more","播放设置") { panel="more";interaction++ }
                 }
-                Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Transparent,Color.Black.copy(alpha=.65f))))) {
-                    if(full) {
+                Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    .background(Brush.verticalGradient(listOf(Color.Transparent,Color.Black.copy(alpha=.65f))))
+                    .then(if (full && !wideControls) Modifier.windowInsetsPadding(WindowInsets.mandatorySystemGestures.only(WindowInsetsSides.Bottom)) else Modifier)) {
+                    if (wideControls) {
                         Text("${time(shownPosition)}/${time(duration)}",quiet.padding(start=20.dp),color=Color.White,fontSize=12.sp,fontFamily=TimeFont)
+                    }
+                    if (full) {
                         VideoSeek(shownPosition,duration,buffered,onStart={beginSeek()},onPreview={previewSeek(it)},onFinish={endSeek(true)},onCancel={endSeek(false)})
                     }
                     Row(Modifier.fillMaxWidth().height(48.dp).padding(horizontal=4.dp),verticalAlignment=Alignment.CenterVertically) {
-                        GlyphButton(if(playing) "pause" else "play",if(playing) "暂停" else "播放", quiet) {
-                            val current = player
-                            if (current == null) requested = true
-                            else if (current.playWhenReady && current.playbackState != Player.STATE_ENDED) current.pause()
-                            else { if(current.playbackState==Player.STATE_ENDED) current.seekTo(0); current.play() }
-                            interaction++
-                        }
+                        GlyphButton(if(playing) "pause" else "play",if(playing) "暂停" else "播放", quiet, ::togglePlayback)
                         if(!full) { VideoSeek(shownPosition,duration,buffered,Modifier.weight(1f).padding(horizontal=8.dp),onStart={beginSeek()},onPreview={previewSeek(it)},onFinish={endSeek(true)},onCancel={endSeek(false)}); Text("${time(shownPosition)}/${time(duration)}",quiet.padding(horizontal=4.dp),color=Color.White,fontSize=11.sp,maxLines=1,fontFamily=TimeFont) }
-                        else { Spacer(Modifier.weight(1f));TextButton(modifier=quiet,onClick={panel="speed";interaction++}) { Text(if(speed==1f) "倍速" else "${speed}X",color=Color.White) } }
-                        GlyphButton(if(full) "exit" else "full",if(full) "退出全屏" else "全屏", quiet) { if(full) leaveFullscreen() else full=true;controls=true;interaction++ }
+                        else {
+                            if (!wideControls) Text("${time(shownPosition)}/${time(duration)}",quiet.padding(start=4.dp),color=Color.White,fontSize=12.sp,fontFamily=TimeFont)
+                            Spacer(Modifier.weight(1f))
+                            TextButton(modifier=quiet,onClick={panel="speed";interaction++}) { Text(if(speed==1f) "倍速" else "${speed}X",color=Color.White) }
+                        }
+                        GlyphButton(if(full) "exit" else "full",if(full) "退出全屏" else "全屏", quiet) { if(full) leaveFullscreen() else enterFullscreen();controls=true;interaction++ }
                     }
                 }
             }
@@ -321,12 +470,34 @@ fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: 
                     Text(" / ${time(duration)}",color=Color(0xFFB8B8B8),fontSize=14.sp,fontWeight=androidx.compose.ui.text.font.FontWeight.SemiBold,fontFamily=TimeFont)
                 }
             }
-            error?.let { message -> Column(Modifier.align(Alignment.Center).background(Color.Black.copy(alpha=.8f)).padding(12.dp)) { Text(message,color=Color.White);TextButton(onClick={
-                error = null
-                preparingAt = android.os.SystemClock.elapsedRealtime()
-                player?.prepare()
-                player?.play()
-            }) {Text("重试")} } }
+            if (full && controls && zoom > 1.005f && !scrubbing && panel == null) {
+                val bottom = if (wideControls) 66.dp else 96.dp
+                Box(
+                    Modifier.align(Alignment.BottomCenter).padding(bottom = bottom)
+                        .size(74.dp, 48.dp).testTag("video_reset_zoom")
+                        .clickable(role = androidx.compose.ui.semantics.Role.Button, onClick = ::resetZoom),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(Modifier.size(62.dp, 36.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(4.dp))
+                        .background(Color.Black.copy(alpha = .68f)), contentAlignment = Alignment.Center) {
+                        Text("还原屏幕", color = VideoPink, fontSize = 11.sp, maxLines = 1)
+                    }
+                }
+            }
+            error?.let { failure ->
+                Column(Modifier.align(Alignment.Center).padding(horizontal = 12.dp)
+                    .background(Color.Black.copy(alpha=.8f)).padding(12.dp)) {
+                    Text(if (externalFailed) "未能打开其他播放器" else failure.message, color=Color.White)
+                    if (failure.decoder) TextButton(onClick = { externalFailed = !openExternalVideo(context, mediaUri) }) {
+                        Text("用其他播放器打开")
+                    } else TextButton(onClick = {
+                        error = null
+                        preparingAt = android.os.SystemClock.elapsedRealtime()
+                        player?.prepare()
+                        player?.play()
+                    }) { Text("重试") }
+                }
+            }
             androidx.compose.animation.AnimatedVisibility(
                 visible = adjustmentVisible && panel == null && !inactive,
                 modifier = Modifier.align(Alignment.Center),
@@ -374,27 +545,87 @@ fun ReferenceVideo(file: RemoteFile, title: String, onBack: () -> Unit, onHome: 
                 }
             }
             if(panel!=null) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.CenterEnd) {
-                VideoMenus(panel,full,speed,loop,{panel=null;interaction++},{rate -> speed=rate;player?.setPlaybackSpeed(rate)},
+                VideoMenus(panel,wideControls,speed,loop,{panel=null;interaction++},{rate -> speed=rate;player?.setPlaybackSpeed(rate)},
                     {enabled -> loop=enabled;player?.repeatMode=if(enabled) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF},
                     onLater,onDownload,{clipboard.setText(androidx.compose.ui.text.AnnotatedString(sourceLink))}, privateMedia)
             }
         }
     } }
-    Box(modifier.background(Color.Black)) { if(!full) content() }
+    if (localPlayback || fullscreenInPlace != null) {
+        if (full) ImmersiveVideoWindow(activity, activity?.window, wideFullscreen)
+        val safePlayer = if (full) Modifier.windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.waterfall)) else Modifier
+        Box(modifier.background(Color.Black).then(safePlayer)) { content() }
+        return
+    }
+    val waitingForPortrait = fullscreenLandscape == true &&
+        LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    Box(modifier.background(Color.Black)) {
+        if (!full && !waitingForPortrait) content()
+    }
     if(full) Dialog(onDismissRequest={if(panel!=null) panel=null else leaveFullscreen()},properties=DialogProperties(usePlatformDefaultWidth=false,decorFitsSystemWindows=false)) {
         val view=LocalView.current
-        DisposableEffect(view) {
-            val window=(view.parent as? DialogWindowProvider)?.window
-            val controller=window?.let { WindowCompat.getInsetsController(it,view) }
-            controller?.systemBarsBehavior=WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller?.hide(WindowInsetsCompat.Type.systemBars())
-            onDispose { controller?.show(WindowInsetsCompat.Type.systemBars()) }
-        }
+        ImmersiveVideoWindow(activity, (view.parent as? DialogWindowProvider)?.window, wideFullscreen)
         Box(Modifier.fillMaxSize().background(Color.Black).windowInsetsPadding(WindowInsets.displayCutout)) {
-            if (!localPlayback || landscape) content()
+            if (fullscreenLandscape != null) content()
         }
     }
 }
+
+@Composable
+private fun ImmersiveVideoWindow(activity: Activity?, window: Window?, landscape: Boolean) {
+    DisposableEffect(window) {
+        val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        val previousBehavior = controller?.systemBarsBehavior
+        val previousLightStatusBar = controller?.isAppearanceLightStatusBars
+        controller?.isAppearanceLightStatusBars = false
+        controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller?.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose {
+            if (previousBehavior != null) controller.systemBarsBehavior = previousBehavior
+            if (previousLightStatusBar != null) controller.isAppearanceLightStatusBars = previousLightStatusBar
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+    DisposableEffect(activity, landscape) {
+        val previousOrientation = activity?.requestedOrientation
+        if (landscape) activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        onDispose {
+            if (landscape && previousOrientation != null &&
+                activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
+                activity.requestedOrientation = previousOrientation
+            }
+        }
+    }
+}
+
+private data class VideoFailure(val message: String, val decoder: Boolean = false)
+
+private fun videoFailure(error: PlaybackException): VideoFailure {
+    val exceedsCapabilities = (error as? ExoPlaybackException)?.rendererFormatSupport == C.FORMAT_EXCEEDS_CAPABILITIES
+    return when {
+        exceedsCapabilities -> VideoFailure("这段视频超出设备解码能力", decoder = true)
+        error.errorCode in PlaybackException.ERROR_CODE_DECODER_INIT_FAILED..PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
+            VideoFailure("当前设备无法解码这段视频", decoder = true)
+        error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> VideoFailure("视频文件已移动或删除")
+        error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> VideoFailure("视频来源暂不可用，请重试")
+        else -> VideoFailure("播放失败，请重试")
+    }
+}
+
+private fun openExternalVideo(context: Context, source: String): Boolean = runCatching {
+    val uri = Uri.parse(source)
+    val shared = when (uri.scheme) {
+        "file" -> FileProvider.getUriForFile(context, "${context.packageName}.downloads", java.io.File(requireNotNull(uri.path)))
+        "content", "https" -> uri
+        else -> return false
+    }
+    val view = Intent(Intent.ACTION_VIEW).setDataAndType(shared, "video/*")
+    if (shared.scheme == "content") {
+        view.clipData = ClipData.newRawUri("视频", shared)
+        view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    context.startActivity(Intent.createChooser(view, "用其他播放器打开"))
+}.isSuccess
 
 @Composable private fun VideoSeek(position: Long,duration: Long,buffered: Long,modifier: Modifier=Modifier,
     onStart:()->Long?,onPreview:(Long)->Unit,onFinish:()->Unit,onCancel:()->Unit) {

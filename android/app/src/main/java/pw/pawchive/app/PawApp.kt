@@ -20,7 +20,10 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Size
 import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.Color
 import androidx.navigationevent.NavigationEvent
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -58,8 +61,10 @@ import pw.pawchive.media.*
 @Serializable data object LoginKey : NavKey
 @Serializable data object SettingsKey : NavKey
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, consumeIncoming: () -> Unit = {}) {
+fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null,
+    onVideoStatusBarChanged: (Boolean) -> Unit = {}, consumeIncoming: () -> Unit = {}) {
     val repo = container.repository
     val app: AppViewModel = viewModel(factory = vmFactory { AppViewModel(repo) })
     val homeStack = rememberNavBackStack(HomeKey)
@@ -229,18 +234,24 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
                     { latestOpen(PostKey(it.service, it.user, it.id)) })
             }
             entry<TransfersKey> { TransferScreen(app, container.downloads, openWork = { latestOpen(DownloadedWorkKey(it)) },
-                openPost = { latestOpen(PostKey(it.service, it.user, it.id)) },
-                openVideo = { latestOpen(DownloadedVideoKey(it)) }, back = { latestBack() }) }
-            entry<DownloadedWorkKey> { key -> DownloadedWorkScreen(key.key, app, container.downloads,
-                openVideo = { latestOpen(DownloadedVideoKey(it)) }, back = { latestBack() }) }
-            entry<DownloadedVideoKey> { key ->
+                openPost = { latestOpen(PostKey(it.service, it.user, it.id)) }, back = { latestBack() }) }
+            entry<DownloadedWorkKey> { key -> DownloadedWorkScreen(key.key, app, container.downloads, back = { latestBack() }) }
+            entry<DownloadedVideoKey>(metadata = NavDisplay.transitionSpec {
+                androidx.compose.animation.EnterTransition.None togetherWith androidx.compose.animation.ExitTransition.None
+            } + NavDisplay.popTransitionSpec {
+                androidx.compose.animation.EnterTransition.None togetherWith androidx.compose.animation.ExitTransition.None
+            } + NavDisplay.predictivePopTransitionSpec {
+                androidx.compose.animation.EnterTransition.None togetherWith androidx.compose.animation.ExitTransition.None
+            }) { key ->
                 val result by produceState<Result<DownloadRow>?>(null, key.id) {
                     value = runCatching { repo.dao.download(key.id) ?: error("文件暂不可用") }
                 }
                 if (result == null) StatusContent(true)
                 else result?.getOrNull()?.let {
+                    val artwork = cachedLocalVideoPreview(it.destination, it.bytes)
                     ReferenceVideo(RemoteFile(it.name, it.id), it.name, { latestBack() }, { latestBack() },
-                        Modifier.fillMaxSize(), mediaUri = it.destination, sourceLink = "", localPlayback = true)
+                        Modifier.fillMaxSize(), mediaUri = it.destination, sourceLink = "", localPlayback = true,
+                        previewBitmap = artwork?.frame, initialDisplayRatio = artwork?.displayRatio ?: 0f)
                 } ?: StatusContent(false, "文件暂不可用")
             }
             entry<LoginKey> { LoginScreen(app) { latestBack() } }
@@ -248,10 +259,26 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
             entry<SettingsSectionKey> { key -> SettingsSectionScreen(key.section, app, latestDark, { app.action { repo.setDark(!latestDark) } }, { latestBack() }, { latestOpen(SettingsSectionKey(it)) }) }
         }
     }
-    Surface(Modifier.fillMaxSize()) {
-        Scaffold(modifier = Modifier.windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout).union(WindowInsets.waterfall)), contentWindowInsets = WindowInsets(0, 0, 0, 0),
+    val top = stack.lastOrNull()
+    val downloadPage = top == TransfersKey || top is DownloadedWorkKey
+    val downloadFullscreen = remember(top) { mutableStateOf(false) }
+    val immersive = (downloadPage && downloadFullscreen.value) || top is DownloadedVideoKey || top is LocalActivityVideoKey
+    val bars = if (downloadPage) WindowInsets.systemBarsIgnoringVisibility else WindowInsets.systemBars
+    val safeArea = if (immersive) Modifier else Modifier.windowInsetsPadding(bars.union(WindowInsets.displayCutout).union(WindowInsets.waterfall))
+    val videoStatusBarRequests = remember { mutableIntStateOf(0) }
+    val videoStatusBar = videoStatusBarRequests.intValue > 0 || top is VideoKey || top is DownloadedVideoKey || top is LocalActivityVideoKey
+    SideEffect { onVideoStatusBarChanged(videoStatusBar) }
+    val statusBarInsets = WindowInsets.statusBars.union(WindowInsets.displayCutout)
+    val statusBarBackground = if (videoStatusBar) Modifier.drawWithContent {
+        drawContent()
+        val height = statusBarInsets.getTop(this).toFloat()
+        if (height > 0f) drawRect(Color.Black, size = Size(size.width, height))
+    } else Modifier
+    Surface(Modifier.fillMaxSize().then(statusBarBackground)) {
+        Scaffold(modifier = safeArea, contentWindowInsets = WindowInsets(0, 0, 0, 0),
             snackbarHost = { PawNoticeHost(app.messages, Modifier.imePadding()) }) { padding ->
-            holder.SaveableStateProvider(tab) {
+            CompositionLocalProvider(LocalDownloadVideoFullscreen provides downloadFullscreen,
+                LocalVideoStatusBarRequests provides videoStatusBarRequests) { holder.SaveableStateProvider(tab) {
                 NavDisplay(backStack = stack, modifier = Modifier.padding(padding)
                     .then(if (stack.size > 1 && stack.lastOrNull() !is WorkSearchKey) Modifier.imePadding() else Modifier)
                     .clipToBounds(), onBack = { back() },
@@ -270,7 +297,7 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null, con
                     },
                     entryDecorators = listOf(rememberSaveableStateHolderNavEntryDecorator(), viewModelDecorator, pageLayerDecorator),
                     entryProvider = provider)
-            }
+            } }
         }
     }
 }

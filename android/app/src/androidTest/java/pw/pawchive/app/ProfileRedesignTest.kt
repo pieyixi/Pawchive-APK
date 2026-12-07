@@ -98,7 +98,7 @@ class ProfileRedesignTest {
         }
         compose.runOnUiThread {
             val coordinator = DownloadCoordinator(compose.activity, repo)
-            compose.activity.setContent { PawTheme(false) { DownloadedWorkScreen(work.key, app, coordinator, {}, {}) } }
+            compose.activity.setContent { PawTheme(false) { DownloadedWorkScreen(work.key, app, coordinator) {} } }
         }
         compose.waitUntil(5000) { compose.onAllNodesWithText(first.name).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithContentDescription("批量管理").performClick()

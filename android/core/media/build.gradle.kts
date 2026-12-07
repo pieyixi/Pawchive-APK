@@ -20,4 +20,5 @@ dependencies {
     implementation("me.saket.telephoto:zoomable-image-coil3:${libs.versions.telephoto.get()}")
     implementation("androidx.media3:media3-exoplayer:${libs.versions.media3.get()}")
     implementation("androidx.media3:media3-ui:${libs.versions.media3.get()}")
+    testImplementation("junit:junit:4.13.2")
 }

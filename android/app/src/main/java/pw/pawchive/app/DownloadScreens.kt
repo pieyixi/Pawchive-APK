@@ -13,6 +13,12 @@ import android.webkit.MimeTypeMap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -42,6 +48,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -60,7 +68,10 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import pw.pawchive.data.*
 import pw.pawchive.download.*
+import pw.pawchive.media.ReferenceVideo
+import pw.pawchive.media.VideoCoverPlaceholder
 import pw.pawchive.media.reader.ReaderThumbnail
+import pw.pawchive.media.displayVideoRatio
 import pw.pawchive.media.reader.ReaderThumbnailGrid
 
 class DownloadFileProvider : FileProvider()
@@ -104,8 +115,11 @@ internal fun rememberWorkDownload(coordinator: DownloadCoordinator, message: (St
 private class DownloadSelection(
     val query: String,
     val checked: Set<String>?,
+    val playVideo: (DownloadRow) -> Unit,
     val toggle: (String) -> Unit,
 )
+
+internal val LocalDownloadVideoFullscreen = compositionLocalOf<MutableState<Boolean>?> { null }
 
 @Composable
 private fun DownloadManagePage(
@@ -127,6 +141,20 @@ private fun DownloadManagePage(
     var renameId by rememberSaveable { mutableStateOf<String?>(null) }
     var renameName by rememberSaveable { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var video by remember { mutableStateOf<DownloadRow?>(null) }
+    val playerVisibility = remember { MutableTransitionState(false) }
+    val fullscreen = LocalDownloadVideoFullscreen.current ?: remember { mutableStateOf(false) }
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(playerVisibility.isIdle, playerVisibility.currentState) {
+        if (playerVisibility.isIdle && !playerVisibility.currentState) video = null
+    }
+    fun playVideo(row: DownloadRow) {
+        focus.clearFocus()
+        keyboard?.hide()
+        video = row
+        playerVisibility.targetState = true
+    }
     val visible = if (managing) remember(query, keys) { keys(query) } else emptySet()
     val checked = selected.toSet().intersect(visible)
     val renameTarget = checked.singleOrNull()?.let { id -> renamableFiles?.firstOrNull { it.id == id && it.status == "complete" } }
@@ -137,43 +165,64 @@ private fun DownloadManagePage(
     fun leave() {
         if (busy) return
         when {
+            playerVisibility.targetState -> playerVisibility.targetState = false
             managing -> finishManaging()
             searching -> { searching = false; query = "" }
             else -> back()
         }
     }
-    BackHandler(managing || searching) { leave() }
-    Page(title, ::leave, actions = {
-        if (!managing) {
-            IconButton(onClick = {
-                searching = !searching
-                if (searching) focusOnSearchOpen.value = true else query = ""
-            }) {
-                Icon(Icons.Outlined.Search, "搜索下载")
-            }
-            BulkManageButton { managing = true }
-        }
-    }, showToolbarDivider = showToolbarDivider) {
-        if (searching && !managing) {
-            ListSearchField(query, { query = it }, "搜索下载", "downloads_search_input", focusOnSearchOpen)
-        }
-        content(DownloadSelection(query, checked.takeIf { managing }) { key ->
-            if (!busy) {
-                managing = true
-                selected = ArrayList(if (key in checked) checked - key else checked + key)
-            }
-        })
-        if (managing) {
-            BulkSelectionBar(visible.isNotEmpty() && visible.all { it in checked }, visible.isNotEmpty() && !busy, {
-                selected = ArrayList(if (it) checked + visible else checked - visible)
-            }) {
-                if (renamableFiles != null && renameFile != null) {
-                    TextButton(enabled = renameTarget != null && !busy, onClick = {
-                        renameTarget?.let { row -> renameName = row.name; renameId = row.id }
-                    }) { Text("重命名") }
+    BackHandler(!fullscreen.value && (managing || searching || playerVisibility.targetState)) { leave() }
+    BoxWithConstraints(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        val playerHeight = if (fullscreen.value) maxHeight else (maxWidth * 9f / 16f).coerceAtMost(maxHeight * .55f)
+        Column(Modifier.fillMaxSize()) {
+            AnimatedVisibility(!playerVisibility.targetState && !fullscreen.value,
+                enter = expandVertically(PawMotion.section(), expandFrom = Alignment.Top) + fadeIn(PawMotion.section()),
+                exit = shrinkVertically(PawMotion.section(), shrinkTowards = Alignment.Top) + fadeOut(PawMotion.section())) {
+                Column {
+                    PageToolbar(title, ::leave, showToolbarDivider) {
+                        if (!managing) {
+                            IconButton(onClick = {
+                                searching = !searching
+                                if (searching) focusOnSearchOpen.value = true else query = ""
+                            }) { Icon(Icons.Outlined.Search, "搜索下载") }
+                            BulkManageButton { managing = true }
+                        }
+                    }
+                    if (searching && !managing) {
+                        ListSearchField(query, { query = it }, "搜索下载", "downloads_search_input", focusOnSearchOpen)
+                    }
                 }
-                TextButton(enabled = checked.isNotEmpty() && !busy, onClick = { confirm = ArrayList(checked) }) {
-                    Text(if (busy) "删除中" else "删除")
+            }
+            AnimatedVisibility(playerVisibility,
+                enter = expandVertically(PawMotion.section(), expandFrom = Alignment.Top),
+                exit = shrinkVertically(PawMotion.section(), shrinkTowards = Alignment.Top)) {
+                video?.let { row -> key(row.id, row.destination) {
+                    val artwork = rememberLocalVideoPreview(row.destination, row.bytes)
+                    ReferenceVideo(RemoteFile(row.name, row.id), row.name,
+                        { playerVisibility.targetState = false }, {}, Modifier.fillMaxWidth().height(playerHeight),
+                        mediaUri = row.destination, sourceLink = "", suspended = !playerVisibility.targetState,
+                        privateMedia = true, previewBitmap = artwork?.frame, initialDisplayRatio = artwork?.displayRatio ?: 0f,
+                        startPlaying = true, fullscreenInPlace = fullscreen)
+                } }
+            }
+            content(DownloadSelection(query, checked.takeIf { managing }, ::playVideo) { key ->
+                if (!busy) {
+                    managing = true
+                    selected = ArrayList(if (key in checked) checked - key else checked + key)
+                }
+            })
+            if (managing) {
+                BulkSelectionBar(visible.isNotEmpty() && visible.all { it in checked }, visible.isNotEmpty() && !busy, {
+                    selected = ArrayList(if (it) checked + visible else checked - visible)
+                }) {
+                    if (renamableFiles != null && renameFile != null) {
+                        TextButton(enabled = renameTarget != null && !busy, onClick = {
+                            renameTarget?.let { row -> renameName = row.name; renameId = row.id }
+                        }) { Text("重命名") }
+                    }
+                    TextButton(enabled = checked.isNotEmpty() && !busy, onClick = { confirm = ArrayList(checked) }) {
+                        Text(if (busy) "删除中" else "删除")
+                    }
                 }
             }
         }
@@ -187,7 +236,10 @@ private fun DownloadManagePage(
             busy = true
             onDelete(deleting) { removed ->
                 busy = false
-                if (removed) finishManaging()
+                if (removed) {
+                    video?.id?.let { if (it in deleting || "file:$it" in deleting) playerVisibility.targetState = false }
+                    finishManaging()
+                }
             }
         },
     ) { Text("文件会从手机删除，正在下载的任务也会取消。") }
@@ -246,8 +298,7 @@ internal fun orderDownloadedWorkKeys(newestFirst: List<String>, savedOrder: List
 @Composable
 fun TransferScreen(
     app: AppViewModel, coordinator: DownloadCoordinator, openWork: (String) -> Unit = {},
-    openPost: (Post) -> Unit = {},
-    openVideo: (String) -> Unit = {}, back: () -> Unit,
+    openPost: (Post) -> Unit = {}, back: () -> Unit,
 ) {
     val library by app.downloadLibrary.collectAsStateWithLifecycle()
     val grouped = library.groups
@@ -293,7 +344,7 @@ fun TransferScreen(
                     }
                     items(old, key = { it.id }) { row ->
                         val key = "file:${row.id}"
-                        TransferFileRow(row, app, coordinator, openVideo = openVideo, checked = state.checked?.contains(key),
+                        TransferFileRow(row, app, coordinator, openVideo = state.playVideo, checked = state.checked?.contains(key),
                             toggle = { state.toggle(key) })
                     }
                 }
@@ -360,7 +411,7 @@ private fun fileSections(rows: List<DownloadRow>, collapsed: Set<String>): List<
 
 @Composable
 internal fun DownloadedWorkScreen(
-    key: String, app: AppViewModel, coordinator: DownloadCoordinator, openVideo: (String) -> Unit, back: () -> Unit,
+    key: String, app: AppViewModel, coordinator: DownloadCoordinator, back: () -> Unit,
 ) {
     val works by app.downloadWorks.collectAsStateWithLifecycle()
     val deleteArchive by app.deleteArchiveAfterExtract.collectAsStateWithLifecycle()
@@ -409,7 +460,7 @@ internal fun DownloadedWorkScreen(
                                 DownloadSourceHeading(title, index > 0, "${group.rows.size} 个")
                             }
                             items(group.rows, key = { it.id }) { row ->
-                                TransferFileRow(row, app, coordinator, openVideo = openVideo, inlineVideo = true,
+                                TransferFileRow(row, app, coordinator, openVideo = state.playVideo, inlineVideo = true,
                                     checked = state.checked?.contains(row.id), toggle = { state.toggle(row.id) })
                             }
                         }
@@ -525,7 +576,7 @@ private fun DownloadedImages(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TransferFileRow(
-    row: DownloadRow, app: AppViewModel, coordinator: DownloadCoordinator, openVideo: (String) -> Unit = {}, depth: Int = 0,
+    row: DownloadRow, app: AppViewModel, coordinator: DownloadCoordinator, openVideo: (DownloadRow) -> Unit = {}, depth: Int = 0,
     extract: (() -> Unit)? = null, extracting: Boolean = false, checked: Boolean?, toggle: () -> Unit,
     inlineVideo: Boolean = false, archiveExtracted: Boolean = false,
 ) {
@@ -536,7 +587,7 @@ private fun TransferFileRow(
         if (row.status != "complete") return
         when (kind) {
             DownloadKind.IMAGE -> context.startActivity(ReaderActivity.downloadedIntent(context, row))
-            DownloadKind.VIDEO -> openVideo(row.id)
+            DownloadKind.VIDEO -> openVideo(row)
             DownloadKind.ARCHIVE -> Unit
             DownloadKind.OTHER -> app.action {
                 val uri = coordinator.openableUri(row.destination)
@@ -607,9 +658,11 @@ private fun TransferFileRow(
     if (showInfo && checked == null) DownloadFileInfoSheet(row) { showInfo = false }
 }
 
-internal data class LocalVideoPreview(val frame: Bitmap?, val duration: String?)
+internal data class LocalVideoPreview(val frame: Bitmap?, val duration: String?, val displayRatio: Float = 0f)
 private val localVideoPreviews = android.util.LruCache<String, LocalVideoPreview>(24)
 private val localVideoPreviewGate = Semaphore(2)
+
+internal fun cachedLocalVideoPreview(uri: String, bytes: Long): LocalVideoPreview? = localVideoPreviews.get("$uri:$bytes")
 
 @Composable
 internal fun rememberLocalVideoPreview(uri: String, bytes: Long): LocalVideoPreview? {
@@ -631,13 +684,13 @@ private fun DownloadVideoCover(row: DownloadRow, play: (() -> Unit)?) {
     val preview = rememberLocalVideoPreview(row.destination, row.bytes)
     Box(Modifier.width(114.dp).aspectRatio(16f / 9f).clip(MaterialTheme.shapes.extraSmall)
         .background(MaterialTheme.colorScheme.surfaceVariant)) {
-        preview?.frame?.let { bitmap ->
+        val bitmap = preview?.frame
+        if (bitmap != null) {
             Image(remember(bitmap) { bitmap.asImageBitmap() }, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        }
+        } else VideoCoverPlaceholder(Modifier.matchParentSize())
         if (play != null) {
             IconButton(onClick = play, modifier = Modifier.align(Alignment.Center)) {
-                Icon(Icons.Outlined.PlayCircle, "播放 ${row.name}", Modifier.size(28.dp),
-                    tint = if (preview?.frame != null) Color.White else MaterialTheme.colorScheme.onSurface)
+                Icon(Icons.Outlined.PlayCircle, "播放 ${row.name}", Modifier.size(28.dp), tint = Color.White)
             }
         }
         preview?.duration?.let { duration ->
@@ -654,10 +707,14 @@ private fun readVideoPreview(context: Context, uri: Uri): LocalVideoPreview? = r
         retriever.setDataSource(context, uri)
         val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
             ?.toLongOrNull()?.let { secondsString(it / 1000) }
+        val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+        val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+        val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+        val ratio = displayVideoRatio(width, height, rotation)
         val frame = if (Build.VERSION.SDK_INT >= 27) {
             retriever.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 224, 126)
         } else uri.path?.let { android.media.ThumbnailUtils.createVideoThumbnail(it, android.provider.MediaStore.Video.Thumbnails.MINI_KIND) }
-        LocalVideoPreview(frame, duration)
+        LocalVideoPreview(frame, duration, ratio)
     } finally { retriever.release() }
 }.getOrNull()
 

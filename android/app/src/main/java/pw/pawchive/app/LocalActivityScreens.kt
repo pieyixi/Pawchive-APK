@@ -58,6 +58,7 @@ import pw.pawchive.data.wireJson
 import pw.pawchive.download.LocalActivity
 import pw.pawchive.download.LocalActivityMedia
 import pw.pawchive.download.LocalActivityStore
+import pw.pawchive.media.VideoCoverPlaceholder
 
 internal sealed interface ActivityFeedEntry {
     val key: String
@@ -148,7 +149,7 @@ internal fun LocalActivityDetail(
                 if (frame != null) {
                     SideEffect { decoded(frame) }
                     Image(remember(frame) { frame.asImageBitmap() }, label, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-                }
+                } else VideoCoverPlaceholder(Modifier.fillMaxSize())
             } else AsyncImage(Uri.parse(file.path), label, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
         },
         info = {
@@ -199,10 +200,10 @@ private fun ActivityMediaTile(
 ) {
     Box(modifier.clip(MaterialTheme.shapes.small).background(MaterialTheme.colorScheme.surfaceVariant)) {
         if (media.isVideo) {
-            val preview = rememberLocalVideoPreview(media.uri, media.bytes)
-            preview?.frame?.let { frame ->
+            val frame = rememberLocalVideoPreview(media.uri, media.bytes)?.frame
+            if (frame != null) {
                 Image(remember(frame) { frame.asImageBitmap() }, media.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            }
+            } else VideoCoverPlaceholder(Modifier.matchParentSize())
             Icon(Icons.Outlined.PlayArrow, media.name, Modifier.align(Alignment.Center).size(30.dp)
                 .background(Color.Black.copy(alpha = .55f), CircleShape).padding(4.dp), tint = Color.White)
         } else AsyncImage(Uri.parse(media.uri), media.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
