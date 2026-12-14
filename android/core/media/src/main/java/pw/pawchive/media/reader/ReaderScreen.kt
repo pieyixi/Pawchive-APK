@@ -210,21 +210,8 @@ fun ReaderScreen(title: String, files: List<RemoteFile>, initialPage: Int,
         }
     }
     if (pageGridOpen) ReaderPageGridSheet(source, files.size, currentPage, downloadedPages, onPageSelected = { pageGridOpen = false; jumpToPage(it) }, onDismiss = { pageGridOpen = false })
-    if (downloadGrid) ReaderPageGridSheet(
-        source, files.size, actedPage, downloadedPages,
-        onPageSelected = { page ->
-            pickedPages = ArrayList(if (page in pickedPages) pickedPages - page else pickedPages + page)
-        },
-        onDismiss = { downloadGrid = false },
-        selectedPages = pickedPages.toSet(),
-        onSelectAll = { pickedPages = if (it) (1..files.size).toCollection(ArrayList()) else arrayListOf() },
-        original = downloadOriginal,
-        onOriginalChange = { downloadOriginal = it },
-        onDownload = {
-            onDownload(pickedPages.sorted().mapNotNull { files.getOrNull(it - 1) }, downloadOriginal)
-            downloadGrid = false
-        },
-    )
+    if (downloadGrid) DownloadGrid(source, files, actedPage, downloadedPages, pickedPages, { pickedPages = it },
+        downloadOriginal, { downloadOriginal = it }, { downloadGrid = false }, onDownload)
     if (optionsOpen) {
         val quickActions = if (localPages.isNotEmpty()) emptyList() else listOf(
             ReaderQuickAction("下载", { rememberVectorPainter(Icons.Default.Download) }) {
@@ -324,4 +311,39 @@ private fun LazyListState.shownSpreads(): Pair<Int, Int>? {
         ?.index ?: first
 
     return first to maxOf(first, lastFullyShown)
+}
+
+@Composable
+fun ImageDownloadSheet(files: List<RemoteFile>, dismiss: () -> Unit, onDownload: (List<RemoteFile>, Boolean) -> Unit) {
+    val context = LocalContext.current
+    val source = remember(files) { PreviewReaderSource(context, files) }
+    DisposableEffect(source) { onDispose { source.close() } }
+    val cached by source.cachedPages.collectAsStateWithLifecycle()
+    var pages by rememberSaveable { mutableStateOf(arrayListOf<Int>()) }
+    var original by rememberSaveable { mutableStateOf(false) }
+    DownloadGrid(source, files, 1, List(files.size) { it in cached }, pages, { pages = it },
+        original, { original = it }, dismiss, onDownload)
+}
+
+@Composable
+private fun DownloadGrid(
+    source: PreviewReaderSource, files: List<RemoteFile>, actedPage: Int, downloadedPages: List<Boolean>,
+    pickedPages: List<Int>, select: (ArrayList<Int>) -> Unit, downloadOriginal: Boolean,
+    setOriginal: (Boolean) -> Unit, dismiss: () -> Unit, onDownload: (List<RemoteFile>, Boolean) -> Unit,
+) {
+    ReaderPageGridSheet(
+        source, files.size, actedPage, downloadedPages,
+        onPageSelected = { page ->
+            select(ArrayList(if (page in pickedPages) pickedPages - page else pickedPages + page))
+        },
+        onDismiss = dismiss,
+        selectedPages = pickedPages.toSet(),
+        onSelectAll = { select(if (it) (1..files.size).toCollection(ArrayList()) else arrayListOf()) },
+        original = downloadOriginal,
+        onOriginalChange = setOriginal,
+        onDownload = {
+            onDownload(pickedPages.sorted().mapNotNull { files.getOrNull(it - 1) }, downloadOriginal)
+            dismiss()
+        },
+    )
 }

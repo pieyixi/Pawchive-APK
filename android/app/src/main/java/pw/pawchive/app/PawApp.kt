@@ -218,7 +218,8 @@ fun PawApp(container: AppContainer, dark: Boolean, incoming: String? = null,
                 DetailScreen(vm, app, { latestBack() }, { latestOpen(AuthorKey(key.service, key.user)) },
                     { context.startActivity(ReaderActivity.intent(context, key.service, key.user, key.post, it)) },
                     { latestOpen(VideoKey(key.service, key.user, key.post, it, key.cover)) },
-                    { latestOpen(FilesKey(key.service, key.user, key.post, key.cover)) }, { latestHome() })
+                    { latestOpen(FilesKey(key.service, key.user, key.post, key.cover)) }, { latestHome() },
+                    downloadFiles = { post, files, original -> latestDownload(post, files, original, key.cover) })
             }
             entry<VideoKey> { key -> MediaDestination(repo, key.service, key.user, key.post) { post -> post.videos.getOrNull(key.page)?.let { file -> ReferenceVideo(file,post.title,{latestBack()},{latestHome()},Modifier.fillMaxSize(),onLater={app.later(post)},onDownload={latestOpen(FilesKey(key.service,key.user,key.post,key.cover))}) } } }
             entry<FilesKey> { key -> Page("下载文件", { latestBack() }) { MediaDestination(repo, key.service, key.user, key.post) { FilesScreen(it) { file -> latestDownload(it, listOf(file), true, key.cover) } } } }

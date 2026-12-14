@@ -14,6 +14,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.text.contextmenu.data.TextContextMenuKeys
 import androidx.compose.foundation.text.contextmenu.modifier.filterTextContextMenuComponents
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Star
+import pw.pawchive.media.reader.ImageDownloadSheet
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -45,7 +47,9 @@ import pw.pawchive.media.PreviewImage
 import pw.pawchive.media.ReferenceVideo
 
 @Composable
-fun DetailScreen(vm: DetailViewModel, app: AppViewModel, onBack: () -> Unit, onAuthor: () -> Unit, onImage: (Int) -> Unit, onVideo: (Int) -> Unit, onFiles: () -> Unit, onHome: () -> Unit = onBack, videoUri: (RemoteFile) -> String = {it.original}) {
+fun DetailScreen(vm: DetailViewModel, app: AppViewModel, onBack: () -> Unit, onAuthor: () -> Unit, onImage: (Int) -> Unit, onVideo: (Int) -> Unit, onFiles: () -> Unit, onHome: () -> Unit = onBack,
+    downloadFiles: (Post, List<RemoteFile>, Boolean) -> Unit = { _, _, _ -> onFiles() },
+    videoUri: (RemoteFile) -> String = {it.original}) {
     val state by vm.state.collectAsStateWithLifecycle()
     val post = state.post
     if (post == null) {
@@ -63,12 +67,9 @@ fun DetailScreen(vm: DetailViewModel, app: AppViewModel, onBack: () -> Unit, onA
             if (state.error != null) StatusContent(false, state.error, vm::load)
         },
         actions = {
-            val selected = favorites.any { it.key == post.key }
-            DetailAction(if (selected) "已收藏" else "收藏", { pickFolder = true }) {
-                Icon(if (selected) Icons.Outlined.Star else Icons.Outlined.StarOutline, null, Modifier.size(22.dp),
-                    tint = if (selected) Color(0xFFE6A700) else LocalContentColor.current)
-            }
-            DetailAction("下载文件", onFiles, primary = true)
+            val later by app.later.collectAsStateWithLifecycle()
+            DetailActions(post, later.any { it.key == post.key }, favorites.any { it.key == post.key },
+                { app.later(post) }, { pickFolder = true }) { files, original -> downloadFiles(post, files, original) }
         })
 }
 
@@ -127,8 +128,8 @@ internal fun WorkDetail(
                 onVideoTabBounds = { videoTabBounds = it }, preview = preview)
             if (actions != null) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp), content = actions)
+                Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp).heightIn(min = 50.dp),
+                    verticalAlignment = Alignment.CenterVertically, content = actions)
             }
         }
         videos.getOrNull(video)?.let { file -> key(file.path) {
@@ -157,18 +158,62 @@ internal fun WorkDetail(
     }
 }
 
+private enum class DownloadKind(val label: String, val unit: String) {
+    Images("图片", "张"), Videos("视频", "个"), Attachments("附件", "个")
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun RowScope.DetailAction(
-    label: String, click: () -> Unit, primary: Boolean = false, enabled: Boolean = true,
-    icon: @Composable () -> Unit = {},
+private fun RowScope.DetailActions(
+    post: Post, later: Boolean, favorite: Boolean, onLater: () -> Unit, onFavorite: () -> Unit,
+    download: (List<RemoteFile>, Boolean) -> Unit,
 ) {
-    Button(onClick = click, enabled = enabled, modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-        shape = RoundedCornerShape(5.dp), colors = ButtonDefaults.buttonColors(
-            containerColor = if (primary) Pink else MaterialTheme.colorScheme.surfaceVariant,
-            contentColor = if (primary) Color(0xFF26121A) else MaterialTheme.colorScheme.onSurface,
-        )) {
-        icon()
-        Text(label)
+    val groups = remember(post) {
+        mapOf(DownloadKind.Images to post.images, DownloadKind.Videos to post.videos,
+            DownloadKind.Attachments to post.files.filterNot { it.isImage || it.isVideo })
+            .filterValues { it.isNotEmpty() }
+    }
+    var open by rememberSaveable(post.key) { mutableStateOf(false) }
+    var kind by rememberSaveable(post.key) { mutableStateOf<DownloadKind?>(null) }
+    val gray = MaterialTheme.colorScheme.onSurfaceVariant
+    Text(groups.entries.joinToString(" · ") { (type, files) -> "${files.size}${type.unit}${type.label}" },
+        Modifier.weight(1f), color = gray, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    Box(Modifier.size(48.dp).quietClick(onClick = onLater), contentAlignment = Alignment.Center) {
+        Icon(Icons.Outlined.WatchLater, if (later) "移出稍后再看" else "稍后再看", Modifier.size(23.dp), if (later) Pink else gray)
+    }
+    Box(Modifier.size(48.dp).quietClick(onClick = onFavorite), contentAlignment = Alignment.Center) {
+        Icon(if (favorite) Icons.Filled.Star else Icons.Outlined.StarOutline, if (favorite) "已收藏" else "收藏",
+            Modifier.size(24.dp), if (favorite) Color(0xFFE6A700) else gray)
+    }
+    Box(Modifier.size(48.dp).quietClick(groups.isNotEmpty()) {
+        kind = groups.keys.singleOrNull()
+        open = true
+    }, contentAlignment = Alignment.Center) {
+        Icon(Icons.Outlined.SaveAlt, "下载", Modifier.size(22.dp), if (groups.isEmpty()) gray.copy(alpha = .35f) else gray)
+    }
+    if (!open) return
+    val dismiss = { open = false }
+    val files = groups[kind]
+    if (files != null && kind == DownloadKind.Images) {
+        ImageDownloadSheet(files, dismiss, download)
+    } else FavoriteBottomSheet(dismiss) {
+        FavoriteSheetGroup(Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp)) {
+            if (files == null) {
+                groups.keys.forEachIndexed { index, type ->
+                    if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    val icon = when (type) {
+                        DownloadKind.Images -> Icons.Outlined.Image
+                        DownloadKind.Videos -> Icons.Outlined.VideoFile
+                        DownloadKind.Attachments -> Icons.Outlined.FolderZip
+                    }
+                    FavoriteSheetAction("下载${type.label}", icon) { kind = type }
+                }
+            } else {
+                DownloadFileList(files, Modifier.heightIn(max = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp * .7f)) {
+                    download(listOf(it), true)
+                }
+            }
+        }
     }
 }
 
@@ -341,11 +386,17 @@ internal fun ExpandedContentSheet(onDismiss: () -> Unit, content: @Composable Co
 @Composable
 fun FilesScreen(post: Post, download: (RemoteFile) -> Unit) {
     val files = post.files.filterNot { it.isImage }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp)) {
+    DownloadFileList(files, Modifier.fillMaxSize(), download)
+}
+
+@Composable
+private fun DownloadFileList(files: List<RemoteFile>, modifier: Modifier, download: (RemoteFile) -> Unit) {
+    LazyColumn(modifier.fillMaxWidth(), contentPadding = PaddingValues(12.dp)) {
         if (files.isEmpty()) item { StatusContent(false, "没有可下载的附件") }
         items(files, key = { it.path }) { file ->
             Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(if (file.isVideo) Icons.Outlined.VideoFile else Icons.Outlined.FolderZip, null, Modifier.padding(end = 12.dp))
+                if (file.isVideo) PreviewImage(file, Modifier.padding(end = 12.dp).size(86.dp, 50.dp))
+                else Icon(Icons.Outlined.FolderZip, null, Modifier.padding(end = 12.dp))
                 Text(file.name.ifBlank { file.path.substringAfterLast('/') }, fontSize = 14.sp, modifier = Modifier.weight(1f), overflow = TextOverflow.Ellipsis, maxLines = 3)
                 TextButton(onClick = { download(file) }) { Text("下载") }
             }
