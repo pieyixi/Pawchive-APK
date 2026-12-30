@@ -179,12 +179,14 @@ internal fun WorkSearchScreen(vm: HomeViewModel, app: AppViewModel, active: Bool
                 val ready = !state.loading || posts.isNotEmpty()
                 var hasShownResults by rememberSaveable(query) { mutableStateOf(false) }
                 LaunchedEffect(ready) { if (ready) hasShownResults = true }
-                val nearEnd by remember(posts.size) { derivedStateOf {
-                    (grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= posts.size - 6
+                val lead = workLayout?.let(::paginationLeadCount) ?: 16
+                val nearEnd by remember(posts.size, lead) { derivedStateOf {
+                    (grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= posts.size - lead
                 } }
                 LaunchedEffect(active, nearEnd, posts.size, state.loading, state.more, state.error) {
                     if (active && posts.isNotEmpty() && nearEnd && !state.loading && state.more && state.error == null) vm.load(true)
                 }
+                if (active && posts.isNotEmpty()) PrefetchWorkCovers(posts, grid)
                 Column(Modifier.fillMaxSize()) {
                     if (ready || hasShownResults) {
                         Box(Modifier.fillMaxWidth().height(44.dp)) {
@@ -212,7 +214,12 @@ internal fun WorkSearchScreen(vm: HomeViewModel, app: AppViewModel, active: Bool
                             }
                         }
                     } else BrowseGrid(layout, grid, Modifier.fillMaxSize().imePadding().testTag("work_search_results")) {
-                        items(posts, key = { it.key }) { post -> WorkCard(post, app, layout = layout) { openPost(post) } }
+                        items(posts, key = { it.key }, contentType = { "work" }) { post ->
+                            WorkCard(post, app, layout = layout, knownAuthor = state.authorNames[post.authorKey]) {
+                                app.repo.seedPostPreview(post)
+                                openPost(post)
+                            }
+                        }
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             when {
                                 state.loading -> StatusContent(true)

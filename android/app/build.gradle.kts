@@ -10,8 +10,8 @@ android {
         applicationId = "pw.pawchive.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 27
-        versionName = "0.3.5"
+        versionCode = 28
+        versionName = "0.3.6"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true; buildConfig = true }

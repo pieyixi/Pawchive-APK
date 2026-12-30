@@ -15,7 +15,7 @@ import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 /** Seekable, bounded HTTP reads; never downloads an entire video to make a thumbnail. */
-private val frameHttpClient by lazy { siteClient().newBuilder().callTimeout(4, TimeUnit.SECONDS).build() }
+private val frameHttpClient by lazy { siteClient(callTimeoutSeconds = 4) }
 private class FrameSource(private val url: String) : MediaDataSource() {
     private val client = frameHttpClient
     private val chunks = LinkedHashMap<Long, ByteArray>()
@@ -58,6 +58,7 @@ private class FrameSource(private val url: String) : MediaDataSource() {
 }
 
 private val frameGate = Semaphore(2)
+private val frameWritesSincePrune = java.util.concurrent.atomic.AtomicInteger(0)
 internal suspend fun firstVideoFrame(context: Context, file: RemoteFile): File? = withContext(Dispatchers.IO) {
     val directory = File(context.cacheDir, "video-frames").apply { mkdirs() }
     val key = MessageDigest.getInstance("SHA-256").digest(file.original.toByteArray()).joinToString("") { "%02x".format(it) }
@@ -74,7 +75,9 @@ internal suspend fun firstVideoFrame(context: Context, file: RemoteFile): File? 
             val frame = retriever.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 320) ?: return@withPermit null
             try { pending.outputStream().use { frame.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, it) } } finally { frame.recycle() }
             if(!pending.renameTo(target)) throw IOException("Cannot cache frame")
-            directory.listFiles()?.filter {it.extension=="jpg"}?.sortedByDescending { it.lastModified() }?.drop(256)?.forEach { it.delete() }
+            if (frameWritesSincePrune.incrementAndGet() % 16 == 0) {
+                directory.listFiles()?.filter { it.extension == "jpg" }?.sortedByDescending { it.lastModified() }?.drop(256)?.forEach { it.delete() }
+            }
             target
         } catch (e: Exception) { if (e is CancellationException) throw e; null }
         finally { pending.delete();retriever.release(); source.close() }

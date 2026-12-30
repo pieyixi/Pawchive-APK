@@ -14,7 +14,7 @@ import kotlin.math.roundToInt
 @Immutable
 internal data class ProfileBitmaps(val pixels: Int, val shortcuts: Map<String, ImageBitmap>, val settings: ImageBitmap)
 
-/** Draw once at four times the actual device pixel size; high-quality sampling is used at display. */
+/** Draw once at twice the actual device pixel size; high-quality sampling is used at display. */
 internal class ProfileIconCache(private val context: Context, private val scope: CoroutineScope) {
     val images = MutableStateFlow<ProfileBitmaps?>(null)
     private var job: Job? = null
@@ -34,7 +34,7 @@ internal class ProfileIconCache(private val context: Context, private val scope:
     }
     private fun render(resource: Int, pixels: Int): ImageBitmap {
         val vector = requireNotNull(ResourcesCompat.getDrawable(context.resources, resource, null)).mutate()
-        val raster = pixels * 4
+        val raster = pixels * 2
         val bitmap = Bitmap.createBitmap(raster, raster, Bitmap.Config.ARGB_8888)
         vector.setBounds(0, 0, raster, raster)
         vector.draw(Canvas(bitmap))

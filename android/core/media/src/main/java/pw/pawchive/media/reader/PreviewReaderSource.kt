@@ -32,17 +32,26 @@ data class ReaderPageInfo(val width: Int = 0, val height: Int = 0) {
 class PreviewReaderSource(private val context: Context, val files: List<RemoteFile>, private val transport: okhttp3.OkHttpClient? = null, directory: File? = null,
     private val localPages: List<Uri> = emptyList()) {
     val cachedPages = MutableStateFlow<Set<Int>>(emptySet())
-    private val connection = lazy { transport ?: siteClient() }
+    private val requestTag = Any()
+    private val connection = lazy { transport ?: siteClient(readTimeoutSeconds = 30) }
     private val client by connection
     val cacheFolder = (directory ?: File(context.cacheDir, "reader-pages")).apply { mkdirs() }
     private val locks = Array(64) { Mutex() }
     private val gate = Semaphore(3)
     private val dimensions = ConcurrentHashMap<Int, ReaderPageInfo>()
+    private val cacheBytes = java.util.concurrent.atomic.AtomicLong(-1L)
+    private val sha256 = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
     @Volatile private var pinned = emptySet<String>()
     fun info(index: Int) = dimensions[index] ?: ReaderPageInfo()
     fun close() {
-        if (connection.isInitialized()) CoroutineScope(Dispatchers.IO).launch {
-            runCatching { client.dispatcher.cancelAll(); client.connectionPool.evictAll() }
+        if (connection.isInitialized()) {
+            val dispatcher = client.dispatcher
+            dispatcher.queuedCalls().filter { it.request().tag() === requestTag }.forEach { it.cancel() }
+            dispatcher.runningCalls().filter { it.request().tag() === requestTag }.forEach { it.cancel() }
+        }
+        // Only evict idle connections when the caller supplied a dedicated transport.
+        if (transport != null) CoroutineScope(Dispatchers.IO).launch {
+            runCatching { transport.connectionPool.evictAll() }
         }
     }
     fun pin(pages: List<Int>) {
@@ -51,7 +60,11 @@ class PreviewReaderSource(private val context: Context, val files: List<RemoteFi
                 ?: listOf(key(files[i].thumbnail), key(files[i].original))
         }.toSet()
     }
-    private fun key(url: String) = MessageDigest.getInstance("SHA-256").digest(url.toByteArray()).joinToString("") { "%02x".format(it) }
+    private fun key(url: String): String {
+        val digest = requireNotNull(sha256.get())
+        digest.reset()
+        return digest.digest(url.toByteArray()).joinToString("") { "%02x".format(it) }
+    }
 
     suspend fun pageUri(index: Int, original: Boolean): Uri {
         val local = localPages.getOrNull(index) ?: return Uri.fromFile(pageFile(index, original))
@@ -84,7 +97,7 @@ class PreviewReaderSource(private val context: Context, val files: List<RemoteFi
                         val snapshot = SingletonImageLoader.get(context).diskCache?.openSnapshot(url)
                         if (snapshot != null) snapshot.use { it.data.toFile().inputStream().use { input -> temp.outputStream().use { out -> input.copyTo(out) } } }
                         else gate.withPermit {
-                            client.newCall(Request.Builder().url(url).build()).await().requireSuccess().use { response ->
+                            client.newCall(Request.Builder().url(url).tag(Any::class.java, requestTag).build()).await().requireSuccess().use { response ->
                                 response.body!!.byteStream().use { input -> temp.outputStream().use { output ->
                                     val buffer = ByteArray(65536)
                                     while (true) {
@@ -109,19 +122,27 @@ class PreviewReaderSource(private val context: Context, val files: List<RemoteFi
                 if (!original) dimensions[index] = ReaderPageInfo(bounds.outWidth, bounds.outHeight)
             }
             if (!original) cachedPages.update { if (index in it) it else it + index }
-            if (committed) prune(name)
+            if (committed) {
+                val added = target.length()
+                val tracked = cacheBytes.get()
+                if (tracked < 0L) prune(name)
+                else if (cacheBytes.addAndGet(added) > 128L * 1024 * 1024) prune(name)
+            }
             target
         }
     }
 
     private fun prune(keep: String) {
-        val files = cacheFolder.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") } ?: return
-        var bytes = files.sumOf { it.length() }
-        for (file in files.sortedBy { it.lastModified() }) {
-            if (bytes <= 128L * 1024 * 1024) break
-            if (file.name == keep || file.name in pinned) continue
-            val length = file.length(); if (file.delete()) bytes -= length
+        val entries = cacheFolder.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") } ?: return
+        var bytes = entries.sumOf { it.length() }
+        if (bytes > 128L * 1024 * 1024) {
+            for (file in entries.sortedBy { it.lastModified() }) {
+                if (bytes <= 128L * 1024 * 1024) break
+                if (file.name == keep || file.name in pinned) continue
+                val length = file.length(); if (file.delete()) bytes -= length
+            }
         }
+        cacheBytes.set(bytes)
     }
 
     /** Same bounded bitmap composition and atomic commit as Hitomi's spreadImage. */

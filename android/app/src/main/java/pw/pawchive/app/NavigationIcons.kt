@@ -39,7 +39,7 @@ internal class NavigationIconCache(private val context: Context, private val sco
 
     private fun render(resource: Int, pixels: Int): ImageBitmap {
         val vector = requireNotNull(ResourcesCompat.getDrawable(context.resources, resource, context.theme)).mutate()
-        val rasterPixels = pixels * 4
+        val rasterPixels = pixels * 2
         val bitmap = Bitmap.createBitmap(rasterPixels, rasterPixels, Bitmap.Config.ARGB_8888)
         vector.setBounds(0, 0, rasterPixels, rasterPixels)
         vector.draw(Canvas(bitmap))

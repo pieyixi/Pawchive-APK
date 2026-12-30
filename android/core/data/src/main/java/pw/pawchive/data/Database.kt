@@ -3,7 +3,7 @@ package pw.pawchive.data
 import androidx.room.*
 import kotlinx.coroutines.flow.Flow
 
-@Entity(tableName = "creators", indices = [Index("name"), Index("updated")])
+@Entity(tableName = "creators", indices = [Index("name"), Index("updated"), Index("indexed"), Index("favorited"), Index("service")])
 data class CreatorRow(@PrimaryKey val key: String, val name: String, val service: String, val updated: Long, val payload: String,
     @ColumnInfo(defaultValue = "0") val indexed: Long = 0, @ColumnInfo(defaultValue = "0") val favorited: Long = 0)
 @Entity(tableName = "posts", primaryKeys = ["scope", "key"], indices = [Index(value = ["scope", "time"])])
@@ -20,7 +20,7 @@ data class CollectionRow(
 }
 @Entity(tableName = "favorite_folders", primaryKeys = ["owner", "id"])
 data class FavoriteFolderRow(val owner: String, val id: String, val name: String, val created: Long)
-@Entity(tableName = "downloads")
+@Entity(tableName = "downloads", indices = [Index(value = ["postKey", "url"])])
 data class DownloadRow(
     @PrimaryKey val id: String, val name: String, val url: String, val destination: String,
     val status: String = "queued", val bytes: Long = 0, val total: Long = -1,
@@ -143,5 +143,5 @@ interface PawDao {
     @Query("DELETE FROM metadata WHERE `key` = :key") suspend fun removeMetadata(key: String)
 }
 
-@Database(entities = [CreatorRow::class, PostRow::class, SyncMark::class, CollectionRow::class, FavoriteFolderRow::class, DownloadRow::class, DownloadWork::class, Metadata::class], version = 5, exportSchema = true)
+@Database(entities = [CreatorRow::class, PostRow::class, SyncMark::class, CollectionRow::class, FavoriteFolderRow::class, DownloadRow::class, DownloadWork::class, Metadata::class], version = 6, exportSchema = true)
 abstract class PawDatabase : RoomDatabase() { abstract fun dao(): PawDao }

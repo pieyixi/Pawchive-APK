@@ -27,7 +27,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.pointer.pointerInput
@@ -69,10 +68,12 @@ fun AuthorScreen(vm: AuthorViewModel, app: AppViewModel, onBack: () -> Unit, onP
     val angle by transition.animateFloat(transitionSpec = { PawMotion.section() }, label = "Chevron") { if (it) 180f else 0f }
     val name = state.creator?.name?.ifBlank { vm.user } ?: vm.user
     val controlTint = if (MaterialTheme.colorScheme.surface.luminance() < .5f) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF999B9E)
-    val nearEnd by remember { derivedStateOf {
+    val lead = paginationLeadCount(layout)
+    val nearEnd by remember(lead) { derivedStateOf {
         val count = grid.layoutInfo.totalItemsCount
-        count > 3 && (grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= count - 7
+        count > 3 && (grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= count - lead
     } }
+    if (active && state.posts.isNotEmpty()) PrefetchWorkCovers(state.posts, grid, indexOffset = 2)
     LaunchedEffect(nearEnd, state.posts.size, state.loading, state.more, state.error) {
         if (nearEnd && state.posts.isNotEmpty() && !state.loading && state.more && state.error == null) vm.load(true)
     }
@@ -164,11 +165,16 @@ fun AuthorScreen(vm: AuthorViewModel, app: AppViewModel, onBack: () -> Unit, onP
                     }
                 }
             }
-            if (savedSideCover != null) itemsIndexed(state.posts, key = { _, post -> post.key }, contentType = { _, _ -> layout }) { index, post ->
-                Box(Modifier.animateItem(fadeInSpec = null, placementSpec = PawMotion.section(), fadeOutSpec = null)
-                    .animateContentSize(if (post.key in resizing) PawMotion.section() else androidx.compose.animation.core.snap())
+            if (savedSideCover != null) itemsIndexed(state.posts, key = { _, post -> post.key }, contentType = { _, _ -> "work" }) { index, post ->
+                val base = Modifier.animateItem(fadeInSpec = null, placementSpec = PawMotion.section(), fadeOutSpec = null)
+                val sized = if (resizing.isNotEmpty() && post.key in resizing) base.animateContentSize(PawMotion.section()) else base
+                Box(sized
                     .padding(horizontal = if (sideCover) 0.dp else 3.dp).padding(top = if (sideCover || index < 2) 0.dp else 10.dp)) {
-                    WorkCard(post, app, layout = layout, sectionStart = index == 0) { focus.clearFocus(); keyboard?.hide(); onPost(post) }
+                    WorkCard(post, app, layout = layout, knownAuthor = name, sectionStart = index == 0) {
+                        focus.clearFocus(); keyboard?.hide()
+                        app.repo.seedPostPreview(post, state.creator)
+                        onPost(post)
+                    }
                 }
             }
             item(key = "author_status", span = { GridItemSpan(maxLineSpan) }) {
@@ -227,12 +233,14 @@ private fun AuthorToolbar(name: String, grid: LazyGridState, searching: Boolean,
     fun progress(): Float = if (searching || grid.firstVisibleItemIndex > 0) 1f else (grid.firstVisibleItemScrollOffset / distance).coerceIn(0f, 1f)
     val background = MaterialTheme.colorScheme.background
     val foreground = MaterialTheme.colorScheme.onSurface
-    val p = progress()
-    val tint = lerp(Color.White, foreground, p)
+    // Cross-fade two static icon layers in the draw phase so header scrolling causes zero recompositions.
     Row(Modifier.fillMaxWidth().height(56.dp).drawBehind { drawRect(background.copy(alpha = progress())) }
         .padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = back, modifier = Modifier.testTag("author_back")) {
-            Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回", tint = tint)
+            Box {
+                Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回", Modifier.graphicsLayer { alpha = 1f - progress() }, tint = Color.White)
+                Icon(Icons.AutoMirrored.Outlined.ArrowBack, null, Modifier.graphicsLayer { alpha = progress() }, tint = foreground)
+            }
         }
         if (searching) {
             SearchInput(query, onQuery, "搜索该作者的作品",
@@ -250,7 +258,12 @@ private fun AuthorToolbar(name: String, grid: LazyGridState, searching: Boolean,
                 Text(name, Modifier.graphicsLayer { alpha = progress() }.testTag("author_collapsed_name"), fontSize = 17.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, color = foreground, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
             }
-            IconButton(onClick = search, modifier = Modifier.testTag("author_search")) { Icon(Icons.Outlined.Search, "搜索作者作品", tint = tint) }
+            IconButton(onClick = search, modifier = Modifier.testTag("author_search")) {
+                Box {
+                    Icon(Icons.Outlined.Search, "搜索作者作品", Modifier.graphicsLayer { alpha = 1f - progress() }, tint = Color.White)
+                    Icon(Icons.Outlined.Search, null, Modifier.graphicsLayer { alpha = progress() }, tint = foreground)
+                }
+            }
         }
     }
 }

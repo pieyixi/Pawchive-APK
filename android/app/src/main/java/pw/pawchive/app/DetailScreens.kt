@@ -41,6 +41,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
 import pw.pawchive.data.*
 import pw.pawchive.media.PreviewImage
@@ -53,22 +57,37 @@ fun DetailScreen(vm: DetailViewModel, app: AppViewModel, onBack: () -> Unit, onA
     val state by vm.state.collectAsStateWithLifecycle()
     val post = state.post
     if (post == null) {
-        StatusContent(state.error == null, state.error, vm::load)
+        StatusContent(state.error == null, state.error) { vm.load(force = true) }
         return
     }
-    val follows by app.follows.collectAsStateWithLifecycle()
-    val favorites by app.favorites.collectAsStateWithLifecycle()
     var pickFolder by rememberSaveable(vm.id) { mutableStateOf(false) }
     if (pickFolder) WorkFavoriteSheet(app, post) { pickFolder = false }
-    WorkDetail(post, post.images, post.videos, onBack, onImage, onVideo, onHome, videoUri,
+    val authorKey = state.creator?.key ?: post.authorKey
+    val followed by remember(app, authorKey) {
+        app.follows.map { list -> list.any { it.key == authorKey } }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(app.follows.value.any { it.key == authorKey })
+    val media = remember(post) {
+        val all = post.files
+        val imgs = all.filter { it.isImage }
+        val vids = all.filter { it.isVideo }
+        val others = all.filterNot { it.isImage || it.isVideo }
+        Triple(imgs, vids, others)
+    }
+    WorkDetail(post, media.first, media.second, onBack, onImage, onVideo, onHome, videoUri,
         sourceLink = "$SITE/${post.service}/user/${post.user}/post/${post.id}", onLater = { app.later(post) }, onFiles = onFiles,
         info = {
-            DetailInfo(post, state.creator, follows.any { it.key == state.creator?.key }, onAuthor, { state.creator?.let(app::follow) })
-            if (state.error != null) StatusContent(false, state.error, vm::load)
+            DetailInfo(post, state.creator, followed, onAuthor, { state.creator?.let(app::follow) })
+            if (state.refreshing) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = Pink, trackColor = Color.Transparent)
+            if (state.error != null) StatusContent(false, state.error) { vm.load(force = true) }
         },
         actions = {
-            val later by app.later.collectAsStateWithLifecycle()
-            DetailActions(post, later.any { it.key == post.key }, favorites.any { it.key == post.key },
+            val later by remember(app, post.key) {
+                app.later.map { list -> list.any { it.key == post.key } }.distinctUntilChanged()
+            }.collectAsStateWithLifecycle(app.later.value.any { it.key == post.key })
+            val favorite by remember(app, post.key) {
+                app.favoriteLibrary.map { it.folderOf(post.key) != null }.distinctUntilChanged()
+            }.collectAsStateWithLifecycle(false)
+            DetailActions(media.first, media.second, media.third, post.key, later, favorite,
                 { app.later(post) }, { pickFolder = true }) { files, original -> downloadFiles(post, files, original) }
         })
 }
@@ -125,7 +144,7 @@ internal fun WorkDetail(
                     selectedPoster = bitmap; origin = bounds
                     video = index; expanded = true
                 },
-                onVideoTabBounds = { videoTabBounds = it }, preview = preview)
+                onVideoTabBounds = { videoTabBounds = it }, preview = preview, hasHeader = false)
             if (actions != null) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp).heightIn(min = 50.dp),
@@ -165,16 +184,16 @@ private enum class DownloadKind(val label: String, val unit: String) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun RowScope.DetailActions(
-    post: Post, later: Boolean, favorite: Boolean, onLater: () -> Unit, onFavorite: () -> Unit,
+    images: List<RemoteFile>, videos: List<RemoteFile>, attachments: List<RemoteFile>, postKey: String,
+    later: Boolean, favorite: Boolean, onLater: () -> Unit, onFavorite: () -> Unit,
     download: (List<RemoteFile>, Boolean) -> Unit,
 ) {
-    val groups = remember(post) {
-        mapOf(DownloadKind.Images to post.images, DownloadKind.Videos to post.videos,
-            DownloadKind.Attachments to post.files.filterNot { it.isImage || it.isVideo })
+    val groups = remember(images, videos, attachments) {
+        mapOf(DownloadKind.Images to images, DownloadKind.Videos to videos, DownloadKind.Attachments to attachments)
             .filterValues { it.isNotEmpty() }
     }
-    var open by rememberSaveable(post.key) { mutableStateOf(false) }
-    var kind by rememberSaveable(post.key) { mutableStateOf<DownloadKind?>(null) }
+    var open by rememberSaveable(postKey) { mutableStateOf(false) }
+    var kind by rememberSaveable(postKey) { mutableStateOf<DownloadKind?>(null) }
     val gray = MaterialTheme.colorScheme.onSurfaceVariant
     Text(groups.entries.joinToString(" · ") { (type, files) -> "${files.size}${type.unit}${type.label}" },
         Modifier.weight(1f), color = gray, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -277,8 +296,45 @@ internal fun DetailMediaLayout(post: Post, onImage: (Int) -> Unit, onVideo: (Int
 @Composable
 internal fun DetailMediaLayout(images: List<RemoteFile>, videos: List<RemoteFile>, onImage: (Int) -> Unit, onVideo: (Int) -> Unit,
     modifier: Modifier = Modifier, onVideoOrigin: ((Int, Rect, android.graphics.Bitmap?) -> Unit)? = null,
-    onVideoTabBounds:(Rect)->Unit={}, preview: DetailPreview = RemoteDetailPreview, header: LazyListScope.() -> Unit = {}) {
+    onVideoTabBounds:(Rect)->Unit={}, preview: DetailPreview = RemoteDetailPreview, hasHeader: Boolean = true, header: LazyListScope.() -> Unit = {}) {
     val pager = rememberPagerState(initialPage = if (images.isEmpty() && videos.isNotEmpty()) 1 else 0, pageCount = { 2 })
+    val tabs: @Composable () -> Unit = {
+        Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background), verticalAlignment = Alignment.CenterVertically) {
+            PagerTabStrip(listOf("图片", "视频"), pager, tabWidth = 64.dp, onTabBounds = { index, bounds -> if (index == 1) onVideoTabBounds(bounds) })
+            Spacer(Modifier.weight(1f))
+            Text(if (pager.currentPage == 0) "${images.size} 张" else "${videos.size} 个", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+    @Composable
+    fun MediaPager(pagerModifier: Modifier, scrollConnection: NestedScrollConnection? = null) {
+        HorizontalPager(state = pager, modifier = pagerModifier.let { if (scrollConnection != null) it.nestedScroll(scrollConnection) else it }.testTag("detail_media_pager"), key = { it }) { page ->
+            val files = if (page == 0) images else videos
+            LazyVerticalGrid(GridCells.Fixed(3), state = rememberLazyGridState(), modifier = Modifier.fillMaxSize().testTag("detail_media_grid_$page"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                itemsIndexed(files, key = { _, file -> file.path }, contentType = { _, _ -> page }) { index, file ->
+                    var bounds by remember { mutableStateOf(Rect.Zero) }
+                    var bitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+                    Column(Modifier.fillMaxWidth().clickable(interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null) { if (page == 0) onImage(index) else if (onVideoOrigin != null) onVideoOrigin(index, bounds, bitmap) else onVideo(index) }, horizontalAlignment = Alignment.CenterHorizontally) {
+                        Box(Modifier.fillMaxWidth().aspectRatio(2f / 3)
+                            .then(if (page == 1) Modifier.onGloballyPositioned { bounds = it.boundsInRoot() } else Modifier)
+                            .clip(RoundedCornerShape(3.dp))) {
+                            preview(file, page == 1, "${if (page == 0) "图片" else "视频"} ${index + 1}") { if (page == 1) bitmap = it }
+                            if (page == 1) Icon(Icons.Outlined.PlayCircle, null, Modifier.size(28.dp).align(Alignment.Center), tint = Color.White)
+                        }
+                        Text("${index + 1}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
+                    }
+                }
+            }
+        }
+    }
+    if (!hasHeader) {
+        // Skip nested BoxWithConstraints + LazyColumn + stickyHeader when WorkDetail owns the fixed top slot.
+        Column(modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            tabs()
+            MediaPager(Modifier.fillMaxWidth().weight(1f))
+        }
+        return
+    }
     val outer = rememberLazyListState()
     val collapseHeader = remember(outer) { object : NestedScrollConnection {
         override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset =
@@ -289,34 +345,8 @@ internal fun DetailMediaLayout(images: List<RemoteFile>, videos: List<RemoteFile
         val pagerHeight = (maxHeight - 89.dp).coerceAtLeast(100.dp)
         LazyColumn(state = outer, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             header()
-            run {
-                stickyHeader(key = "media_tabs") {
-                    Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background), verticalAlignment = Alignment.CenterVertically) {
-                        PagerTabStrip(listOf("图片", "视频"), pager, tabWidth = 64.dp,onTabBounds={index,bounds -> if(index==1) onVideoTabBounds(bounds)})
-                        Spacer(Modifier.weight(1f))
-                        Text(if (pager.currentPage == 0) "${images.size} 张" else "${videos.size} 个", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                item(key = "media_pages") {
-                    HorizontalPager(state = pager, modifier = Modifier.fillMaxWidth().height(pagerHeight).nestedScroll(collapseHeader).testTag("detail_media_pager"), key = { it }) { page ->
-                        val files = if (page == 0) images else videos
-                        LazyVerticalGrid(GridCells.Fixed(3), state = rememberLazyGridState(), modifier = Modifier.fillMaxSize().testTag("detail_media_grid_$page"),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                            itemsIndexed(files, key = { _, file -> file.path }) { index, file ->
-                                var bounds by remember { mutableStateOf(Rect.Zero) }
-                                var bitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
-                                Column(Modifier.fillMaxWidth().clickable(interactionSource=remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication=null) { if (page == 0) onImage(index) else if(onVideoOrigin!=null) onVideoOrigin(index,bounds,bitmap) else onVideo(index) }, horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Box(Modifier.fillMaxWidth().aspectRatio(2f / 3).onGloballyPositioned { bounds=it.boundsInRoot() }.clip(RoundedCornerShape(3.dp))) {
-                                        preview(file, page == 1, "${if (page == 0) "图片" else "视频"} ${index + 1}") { bitmap = it }
-                                        if (page == 1) Icon(Icons.Outlined.PlayCircle, null, Modifier.size(28.dp).align(Alignment.Center), tint = Color.White)
-                                    }
-                                    Text("${index + 1}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            stickyHeader(key = "media_tabs") { tabs() }
+            item(key = "media_pages") { MediaPager(Modifier.fillMaxWidth().height(pagerHeight), collapseHeader) }
         }
     }
 }
@@ -324,24 +354,34 @@ internal fun DetailMediaLayout(images: List<RemoteFile>, videos: List<RemoteFile
 @Composable
 private fun FoldedContent(html: String) {
     val linkColor = MaterialTheme.colorScheme.primary
-    val annotated = remember(html, linkColor) {
-        val document = Jsoup.parseBodyFragment(html)
-        document.select("script,style,iframe,object,embed,img,video,audio").remove()
-        val spanned = HtmlCompat.fromHtml(document.body().html(), HtmlCompat.FROM_HTML_MODE_COMPACT) as Spanned
-        buildAnnotatedString {
-            append(spanned.toString().trimEnd())
-            spanned.getSpans(0, spanned.length, URLSpan::class.java).forEach { span ->
-                val start = spanned.getSpanStart(span).coerceIn(0, length); val end = spanned.getSpanEnd(span).coerceIn(start, length)
-                if (span.url.startsWith("https://") || span.url.startsWith("http://")) addLink(LinkAnnotation.Url(span.url, TextLinkStyles(SpanStyle(color = linkColor, textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline))), start, end)
+    val plain = remember(html) { '<' !in html && '&' !in html }
+    val annotated by produceState<AnnotatedString?>(
+        initialValue = if (plain) AnnotatedString(html.trimEnd()) else null,
+        html,
+        linkColor,
+    ) {
+        if (plain) {
+            value = AnnotatedString(html.trimEnd())
+            return@produceState
+        }
+        value = withContext(Dispatchers.Default) {
+            val document = Jsoup.parseBodyFragment(html)
+            document.select("script,style,iframe,object,embed,img,video,audio").remove()
+            val spanned = HtmlCompat.fromHtml(document.body().html(), HtmlCompat.FROM_HTML_MODE_COMPACT) as Spanned
+            buildAnnotatedString {
+                append(spanned.toString().trimEnd())
+                spanned.getSpans(0, spanned.length, URLSpan::class.java).forEach { span ->
+                    val start = spanned.getSpanStart(span).coerceIn(0, length); val end = spanned.getSpanEnd(span).coerceIn(start, length)
+                    if (span.url.startsWith("https://") || span.url.startsWith("http://")) addLink(LinkAnnotation.Url(span.url, TextLinkStyles(SpanStyle(color = linkColor, textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline))), start, end)
+                }
+                spanned.getSpans(0, spanned.length, StyleSpan::class.java).forEach { span -> if (span.style == Typeface.BOLD) {
+                    val start = spanned.getSpanStart(span).coerceIn(0, length); val end = spanned.getSpanEnd(span).coerceIn(start, length)
+                    addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, end)
+                } }
             }
-            spanned.getSpans(0, spanned.length, StyleSpan::class.java).forEach { span -> if (span.style == Typeface.BOLD) {
-                val start = spanned.getSpanStart(span).coerceIn(0, length); val end = spanned.getSpanEnd(span).coerceIn(start, length)
-                addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, end)
-            } }
         }
     }
-    DetailBody(annotated)
-
+    annotated?.let { DetailBody(it) }
 }
 
 @Composable

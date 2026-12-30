@@ -1,6 +1,13 @@
 package pw.pawchive.data
 
-val Post.hasVisualMedia: Boolean get() = files.any { it.isImage || it.isVideo }
+val Post.hasVisualMedia: Boolean get() {
+    file?.let { if (it.path.isNotBlank() && (it.isImage || it.isVideo)) return true }
+    for (i in attachments.indices) {
+        val candidate = attachments[i]
+        if (candidate.path.isNotBlank() && (candidate.isImage || candidate.isVideo)) return true
+    }
+    return false
+}
 fun List<Post>.visibleWorks(mediaOnly: Boolean): List<Post> = if (mediaOnly) filter { it.hasVisualMedia } else this
 
 data class WorkSearchPage(

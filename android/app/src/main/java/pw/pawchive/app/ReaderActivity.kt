@@ -78,7 +78,7 @@ class ReaderActivity : ComponentActivity() {
                         post = Post(entry.id, "", "", entry.title.ifBlank { "本地动态" },
                             attachments = images.mapIndexed { index, _ -> RemoteFile("$index.jpg", "/$index.jpg") })
                     } else if (downloadId == null) {
-                        post = repository.cachedPosts("post:$service:$user:$postId").firstOrNull() ?: repository.post(service, user, postId)
+                        post = repository.cachedPost(service, user, postId) ?: repository.post(service, user, postId)
                     } else {
                         val selected = repository.dao.download(downloadId) ?: error("下载记录不存在")
                         val rows = selected.postKey?.let { key ->

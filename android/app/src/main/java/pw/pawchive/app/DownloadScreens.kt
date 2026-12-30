@@ -659,8 +659,9 @@ private fun TransferFileRow(
 }
 
 internal data class LocalVideoPreview(val frame: Bitmap?, val duration: String?, val displayRatio: Float = 0f)
-private val localVideoPreviews = android.util.LruCache<String, LocalVideoPreview>(24)
+private val localVideoPreviews = android.util.LruCache<String, LocalVideoPreview>(64)
 private val localVideoPreviewGate = Semaphore(2)
+private val localThumbPruneCounter = java.util.concurrent.atomic.AtomicInteger(0)
 
 internal fun cachedLocalVideoPreview(uri: String, bytes: Long): LocalVideoPreview? = localVideoPreviews.get("$uri:$bytes")
 
@@ -671,7 +672,7 @@ internal fun rememberLocalVideoPreview(uri: String, bytes: Long): LocalVideoPrev
     val preview by produceState(localVideoPreviews.get(key), key) {
         value = withContext(Dispatchers.IO) {
             localVideoPreviewGate.withPermit {
-                localVideoPreviews.get(key) ?: readVideoPreview(context, Uri.parse(uri))
+                localVideoPreviews.get(key) ?: readVideoPreview(context, Uri.parse(uri), key)
                     ?.also { localVideoPreviews.put(key, it) }
             }
         }
@@ -701,22 +702,67 @@ private fun DownloadVideoCover(row: DownloadRow, play: (() -> Unit)?) {
     }
 }
 
-private fun readVideoPreview(context: Context, uri: Uri): LocalVideoPreview? = runCatching {
-    val retriever = MediaMetadataRetriever()
-    try {
-        retriever.setDataSource(context, uri)
-        val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-            ?.toLongOrNull()?.let { secondsString(it / 1000) }
-        val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-        val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-        val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-        val ratio = displayVideoRatio(width, height, rotation)
-        val frame = if (Build.VERSION.SDK_INT >= 27) {
-            retriever.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 224, 126)
-        } else uri.path?.let { android.media.ThumbnailUtils.createVideoThumbnail(it, android.provider.MediaStore.Video.Thumbnails.MINI_KIND) }
-        LocalVideoPreview(frame, duration, ratio)
-    } finally { retriever.release() }
-}.getOrNull()
+private fun localVideoThumbHash(key: String): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest(key.toByteArray()).joinToString("") { "%02x".format(it) }
+
+private fun readCachedVideoPreview(context: Context, key: String): LocalVideoPreview? {
+    val dir = java.io.File(context.cacheDir, "local-video-thumbs")
+    val hash = localVideoThumbHash(key)
+    val meta = java.io.File(dir, "$hash.meta")
+    if (!meta.isFile) return null
+    val parts = runCatching { meta.readText().split('|', limit = 3) }.getOrNull() ?: return null
+    if (parts.size != 3) return null
+    val duration = parts[0].takeIf(String::isNotEmpty)
+    val ratio = parts[1].toFloatOrNull() ?: 0f
+    val image = java.io.File(dir, "$hash.jpg")
+    val frame = if (image.isFile) BitmapFactory.decodeFile(image.path) else null
+    if (parts[2] == "1" && frame == null) return null
+    return LocalVideoPreview(frame, duration, ratio)
+}
+
+private fun writeCachedVideoPreview(context: Context, key: String, preview: LocalVideoPreview) {
+    val dir = java.io.File(context.cacheDir, "local-video-thumbs").apply { mkdirs() }
+    val hash = localVideoThumbHash(key)
+    val image = java.io.File(dir, "$hash.jpg")
+    var hasImage = false
+    if (preview.frame != null) {
+        val temp = java.io.File(dir, "$hash-${java.util.UUID.randomUUID()}.tmp")
+        hasImage = runCatching {
+            temp.outputStream().use { preview.frame.compress(Bitmap.CompressFormat.JPEG, 82, it) } && temp.renameTo(image)
+        }.getOrDefault(false)
+        temp.delete()
+    }
+    runCatching {
+        java.io.File(dir, "$hash.meta").writeText("${preview.duration.orEmpty()}|${preview.displayRatio}|${if (hasImage) 1 else 0}")
+    }
+    if (localThumbPruneCounter.incrementAndGet() % 16 == 0) {
+        val files = dir.listFiles()?.filter { it.isFile && (it.extension == "jpg" || it.extension == "meta") } ?: return
+        val keep = files.groupBy { it.nameWithoutExtension }.entries
+            .sortedByDescending { (_, group) -> group.maxOf { it.lastModified() } }
+            .take(128).map { it.key }.toSet()
+        files.filterNot { it.nameWithoutExtension in keep }.forEach { it.delete() }
+    }
+}
+
+private fun readVideoPreview(context: Context, uri: Uri, cacheKey: String): LocalVideoPreview? {
+    readCachedVideoPreview(context, cacheKey)?.let { return it }
+    return runCatching {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(context, uri)
+            val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()?.let { secondsString(it / 1000) }
+            val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            val ratio = displayVideoRatio(width, height, rotation)
+            val frame = if (Build.VERSION.SDK_INT >= 27) {
+                retriever.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 224, 126)
+            } else uri.path?.let { android.media.ThumbnailUtils.createVideoThumbnail(it, android.provider.MediaStore.Video.Thumbnails.MINI_KIND) }
+            LocalVideoPreview(frame, duration, ratio).also { writeCachedVideoPreview(context, cacheKey, it) }
+        } finally { retriever.release() }
+    }.getOrNull()
+}
 
 private data class DownloadFileInfo(val bytes: Long?, val dimensions: String? = null, val duration: String? = null)
 

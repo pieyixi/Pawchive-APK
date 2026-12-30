@@ -44,7 +44,7 @@ import okio.Path.Companion.toOkioPath
 fun installImageLoader(context: Context) {
     SingletonImageLoader.setSafe {
         ImageLoader.Builder(context).components {
-            add(OkHttpNetworkFetcherFactory(callFactory = { siteClient() }))
+            add(OkHttpNetworkFetcherFactory(callFactory = { siteClient(readTimeoutSeconds = 30) }))
             if (Build.VERSION.SDK_INT >= 28) add(AnimatedImageDecoder.Factory()) else add(GifDecoder.Factory())
         }.memoryCache { MemoryCache.Builder().maxSizePercent(context, 0.16).build() }
             .diskCache { DiskCache.Builder().directory(context.cacheDir.resolve("images").toOkioPath()).maxSizeBytes(256L * 1024 * 1024).build() }
@@ -79,28 +79,63 @@ fun VideoCoverPlaceholder(modifier: Modifier = Modifier) {
     }
 }
 
+private val thumbnailMemoryKeys = object : LinkedHashMap<String, MemoryCache.Key>(64, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MemoryCache.Key>?): Boolean = size > 128
+}
+
+private fun rememberThumbnailMemoryKey(url: String, key: MemoryCache.Key?) {
+    if (key == null) return
+    synchronized(thumbnailMemoryKeys) { thumbnailMemoryKeys[url] = key }
+}
+
+private fun cachedThumbnailMemoryKey(url: String): MemoryCache.Key? =
+    synchronized(thumbnailMemoryKeys) { thumbnailMemoryKeys[url] }
+
 @Composable
-fun PreviewImage(file: RemoteFile?, modifier: Modifier = Modifier, description: String? = null, scale: ContentScale = ContentScale.Fit, background: Color = MaterialTheme.colorScheme.background, videoPlaceholder: Boolean = true, onBitmap: (android.graphics.Bitmap)->Unit = {}) {
+private fun VideoFallbackFrame(file: RemoteFile, failed: Boolean, onFrame: (java.io.File?) -> Unit) {
+    val context = LocalContext.current
+    val frame by produceState<java.io.File?>(null, file.path, failed) {
+        if (failed) value = firstVideoFrame(context.applicationContext, file)
+    }
+    LaunchedEffect(frame) { onFrame(frame) }
+}
+
+@Composable
+fun PreviewImage(file: RemoteFile?, modifier: Modifier = Modifier, description: String? = null, scale: ContentScale = ContentScale.Fit, background: Color = MaterialTheme.colorScheme.background, videoPlaceholder: Boolean = true, onBitmap: ((android.graphics.Bitmap) -> Unit)? = null) {
     var failed by remember(file?.path) { mutableStateOf(false) }
     var coverReady by remember(file) { mutableStateOf(false) }
+    var frame by remember(file?.path) { mutableStateOf<java.io.File?>(null) }
+    val isVideo = file?.isVideo == true
     val context = LocalContext.current
-    val frame by produceState<java.io.File?>(null, file?.path, failed) {
-        if (failed && file?.isVideo == true) value = firstVideoFrame(context.applicationContext, file)
+    if (file != null && isVideo && failed) {
+        VideoFallbackFrame(file, failed) { frame = it }
     }
     Box(modifier.background(background), contentAlignment = Alignment.Center) {
-        if (file?.isVideo == true) {
+        if (isVideo) {
             if (videoPlaceholder && !coverReady) VideoCoverPlaceholder(Modifier.matchParentSize())
         } else if (file == null || failed) {
             Text(if (file == null) "暂无封面" else "预览暂不可用", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
         }
         if (file != null) {
-            AsyncImage(model = frame ?: file.thumbnail, contentDescription = description,
+            val thumbnailUrl = file.thumbnail
+            val model: Any = frame ?: remember(context, thumbnailUrl) {
+                val placeholder = cachedThumbnailMemoryKey(thumbnailUrl)
+                ImageRequest.Builder(context)
+                    .data(thumbnailUrl)
+                    .apply { if (placeholder != null) placeholderMemoryCacheKey(placeholder) }
+                    .build()
+            }
+            AsyncImage(model = model, contentDescription = description,
                 modifier = Modifier.fillMaxSize(), contentScale = scale,
-                onError = { coverReady = false; if (frame == null) failed = true },
+                onError = {
+                    if (isVideo && coverReady) coverReady = false
+                    if (frame == null && !failed) failed = true
+                },
                 onSuccess = {
-                    coverReady = true
-                    if (frame == null) failed = false
-                    (it.result.image as? coil3.BitmapImage)?.bitmap?.let(onBitmap)
+                    if (frame == null) rememberThumbnailMemoryKey(thumbnailUrl, it.result.memoryCacheKey)
+                    if (isVideo && !coverReady) coverReady = true
+                    if (frame == null && failed) failed = false
+                    if (onBitmap != null) (it.result.image as? coil3.BitmapImage)?.bitmap?.let(onBitmap)
                 })
         }
     }

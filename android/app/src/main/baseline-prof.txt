@@ -2,5 +2,8 @@
 # Library baseline profiles remain merged by AGP; no device/user data is included.
 # Startup + main navigation, search, cached pages and settings.
 HSPLpw/pawchive/app/**;->**(**)**
-# Reader entry, immediate touch response, lazy page layout and options.
+# Hot data, networking, caching, JSON and Room repository paths (non-startup wildcard).
+HPLpw/pawchive/data/**;->**(**)**
+# Media loading, thumbnails, video controls and reader entry/layout.
+HPLpw/pawchive/media/**;->**(**)**
 HPLpw/pawchive/media/reader/**;->**(**)**

@@ -22,9 +22,29 @@ interface PawApi {
     @GET("account/favorites") suspend fun favoriteAuthors(@Query("type") type: String = "artist"): List<Creator>
     @GET("account/favorites") suspend fun favoritePosts(@Query("type") type: String = "post"): List<Post>
 }
-fun siteClient(jar: CookieJar = CookieJar.NO_COOKIES): OkHttpClient = OkHttpClient.Builder()
-    .cookieJar(jar).connectTimeout(20, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS)
-    .addInterceptor { chain -> chain.proceed(chain.request().newBuilder().header("User-Agent", "PawchiveAndroid/0.1.0").build()) }
+private val sharedHttpBase: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 48
+            maxRequestsPerHost = 12
+        })
+        .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .addInterceptor { chain ->
+            chain.proceed(chain.request().newBuilder().header("User-Agent", "PawchiveAndroid/0.1.0").build())
+        }
+        .build()
+}
+
+fun siteClient(
+    jar: CookieJar = CookieJar.NO_COOKIES,
+    readTimeoutSeconds: Long = 60,
+    callTimeoutSeconds: Long = 0,
+): OkHttpClient = sharedHttpBase.newBuilder()
+    .cookieJar(jar)
+    .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
+    .callTimeout(callTimeoutSeconds, TimeUnit.SECONDS)
     .build()
 fun pawApi(client: OkHttpClient, baseUrl: String = "$SITE/api/v1/"): PawApi = Retrofit.Builder().baseUrl(baseUrl).client(client)
     .addConverterFactory(wireJson.asConverterFactory("application/json".toMediaType())).build().create(PawApi::class.java)

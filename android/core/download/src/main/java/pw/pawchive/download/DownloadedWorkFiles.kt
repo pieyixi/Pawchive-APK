@@ -50,7 +50,21 @@ fun downloadedWorkFiles(repository: PawRepository, key: String): Flow<Downloaded
     }
     val dao = repository.dao
     var legacySources: Map<String, ArchiveOrigin>? = null
+    var lastStructure: List<Any>? = null
+    var lastOrganized: DownloadedWorkFiles? = null
+    // Byte progress ticks every 750ms; keep live row values without re-running regex natural-name sorting.
     dao.downloadsForWork(key).collect { rows ->
+        val structure = rows.map { listOf(it.id, it.name, it.directory, it.status, it.workOrder ?: -1, it.archiveId.orEmpty(), it.archiveName.orEmpty(), it.url) }
+        val previous = lastOrganized
+        if (previous != null && structure == lastStructure) {
+            val byId = rows.associateBy(DownloadRow::id)
+            emit(previous.copy(
+                images = previous.images.map { g -> g.copy(rows = g.rows.map { byId[it.id] ?: it }) },
+                videos = previous.videos.map { g -> g.copy(rows = g.rows.map { byId[it.id] ?: it }) },
+                files = previous.files.map { byId[it.id] ?: it },
+            ))
+            return@collect
+        }
         val known = legacySources ?: run {
             val markers = rows.filter { downloadKind(it) == DownloadKind.ARCHIVE }
                 .associateBy { "archive-extracted:${it.id}" }
@@ -64,7 +78,10 @@ fun downloadedWorkFiles(repository: PawRepository, key: String): Flow<Downloaded
                 }
             }.also { legacySources = it }
         }
-        emit(organizeDownloadedWork(rows, cachedOrder, known))
+        val organized = organizeDownloadedWork(rows, cachedOrder, known)
+        lastStructure = structure
+        lastOrganized = organized
+        emit(organized)
     }
 }.flowOn(Dispatchers.Default)
 

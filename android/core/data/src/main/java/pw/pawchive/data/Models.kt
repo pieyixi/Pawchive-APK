@@ -10,6 +10,10 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 
 const val SITE = "https://pawchive.pw"
 val wireJson = Json { ignoreUnknownKeys = true; coerceInputValues = true; explicitNulls = false }
+private val siteHttpUrl = SITE.toHttpUrl()
+private val hashFileRegex = Regex("^[a-fA-F0-9]{32,}\\.[a-zA-Z0-9]+$")
+private val imageExtensions = setOf("jpg", "jpeg", "png", "webp", "gif", "avif", "bmp")
+private val videoExtensions = setOf("mp4", "webm", "mov", "m4v", "mkv")
 
 enum class HomeWorkLayout(val preference: String) {
     TWO_COLUMNS("two_columns"),
@@ -32,8 +36,8 @@ data class Creator(
 @Serializable
 data class RemoteFile(val name: String = "", val path: String = "", val server: String = "") {
     val extension get() = (name.ifBlank { path }).substringAfterLast('.', "").lowercase()
-    val isImage get() = extension in setOf("jpg", "jpeg", "png", "webp", "gif", "avif", "bmp")
-    val isVideo get() = extension in setOf("mp4", "webm", "mov", "m4v", "mkv")
+    val isImage get() = extension in imageExtensions
+    val isVideo get() = extension in videoExtensions
     val original: String get() {
         require(path.startsWith('/') && !path.contains("..")) { "文件路径无效" }
         val host = server.ifBlank { SITE }.trimEnd('/').toHttpUrl()
@@ -42,8 +46,7 @@ data class RemoteFile(val name: String = "", val path: String = "", val server: 
     }
     val thumbnail: String get() {
         val base = path.substringAfterLast('/')
-        val hash = Regex("^[a-fA-F0-9]{32,}\\.[a-zA-Z0-9]+$").matches(base)
-        val tail = if (hash) "/${base.take(2)}/${base.substring(2, 4)}/$base" else "/${path.trimStart('/')}"
+        val tail = if (hashFileRegex.matches(base)) "/${base.take(2)}/${base.substring(2, 4)}/$base" else "/${path.trimStart('/')}"
         return "https://img.pawchive.pw/thumbnail/data$tail"
     }
 }
@@ -65,11 +68,27 @@ data class Post(
     val files get() = (listOfNotNull(file) + attachments).filter { it.path.isNotBlank() }.distinctBy { it.path }
     val images get() = files.filter { it.isImage }
     val videos get() = files.filter { it.isVideo }
-    val cover get() = images.firstOrNull() ?: videos.firstOrNull()
+    /** Single-pass lookup avoids allocating intermediate file/image/video lists on every card. */
+    val cover: RemoteFile? get() {
+        var firstVideo: RemoteFile? = null
+        file?.let { candidate ->
+            if (candidate.path.isNotBlank()) {
+                if (candidate.isImage) return candidate
+                if (candidate.isVideo) firstVideo = candidate
+            }
+        }
+        for (i in attachments.indices) {
+            val candidate = attachments[i]
+            if (candidate.path.isBlank()) continue
+            if (candidate.isImage) return candidate
+            if (firstVideo == null && candidate.isVideo) firstVideo = candidate
+        }
+        return firstVideo
+    }
     fun compact() = copy(content = "")
 }
 
-fun segment(value: String): String = SITE.toHttpUrl().newBuilder().addPathSegment(value).build().encodedPath.removePrefix("/")
+fun segment(value: String): String = siteHttpUrl.newBuilder().addPathSegment(value).build().encodedPath.removePrefix("/")
 fun timeValue(value: JsonElement?): Long {
     val str = (value as? JsonPrimitive)?.contentOrNull ?: return 0
     str.toDoubleOrNull()?.let { return if (it > 1e12) it.toLong() else (it * 1000).toLong() }

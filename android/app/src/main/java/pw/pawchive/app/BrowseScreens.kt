@@ -50,12 +50,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import pw.pawchive.data.*
 import pw.pawchive.media.PreviewImage
 import pw.pawchive.download.LocalActivity
 
 private val WorkSizeAnimation = tween<IntSize>(210)
-private val OffscreenWorkSize = snap<IntSize>()
 
 @Composable
 fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) -> Unit, onMine: () -> Unit,
@@ -90,6 +91,7 @@ fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
     }
     BackHandler(filtering) { filtering = false }
     val follows by app.follows.collectAsStateWithLifecycle()
+    val followedKeys = remember(follows) { follows.mapTo(HashSet(follows.size)) { it.key } }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     // Keep the input connection alive through the IME exit. Stopping it mid-animation
@@ -172,26 +174,33 @@ fun HomeScreen(app: AppViewModel, onAuthor: (Creator) -> Unit, onPost: (Post) ->
             }
             val count = if (page == 0) visibleCreators.size else visiblePosts.size
             val loadedCount = if (page == 0) state.creators.size else state.posts.size
-            val nearEnd by remember(grid, count) { derivedStateOf {
-                (grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= count - 6
+            val layout = if (page == 0) HomeWorkLayout.TWO_COLUMNS else homeWorkLayout
+            val lead = layout?.let(::paginationLeadCount) ?: 16
+            val nearEnd by remember(grid, count, lead) { derivedStateOf {
+                (grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= count - lead
             } }
             val deferPaging = page == 1 && layoutTransitionActive
             LaunchedEffect(nearEnd, count, loadedCount, state.loading, state.more, state.error, deferPaging) {
                 if (!deferPaging && count > 0 && loadedCount > 0 && nearEnd && state.more && !state.loading && state.error == null) pageVm.load(true)
             }
-            val layout = if (page == 0) HomeWorkLayout.TWO_COLUMNS else homeWorkLayout
             if (layout == null) return@HorizontalPager
+            if (page == 1 && visiblePosts.isNotEmpty()) PrefetchWorkCovers(visiblePosts, grid)
             BrowseGrid(layout, grid, Modifier.fillMaxSize().testTag("home_grid_$page"), works = page == 1) {
                 if (page == 0) items(visibleCreators, key = { it.key }) { author ->
                     BrowseAuthorCard(author, { onAuthor(author) }, Modifier.testTag("home_author_card")) {
-                        AvatarFollowBadge(follows.any { it.key == author.key }, author.name.ifBlank { author.id },
+                        AvatarFollowBadge(author.key in followedKeys, author.name.ifBlank { author.id },
                             { app.follow(author) }, Modifier.align(Alignment.BottomEnd))
                     }
                 } else items(visiblePosts, key = { it.key }, contentType = { "work" }) {
                     val placement = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
-                    val sizeAnimation = if (it.key in resizingWorkKeys) WorkSizeAnimation else OffscreenWorkSize
-                    Box(placement.animateContentSize(sizeAnimation)) {
-                        WorkCard(it, app, layout = layout) { onPost(it) }
+                    val sizing = if (layoutTransitionActive && it.key in resizingWorkKeys) {
+                        placement.animateContentSize(WorkSizeAnimation)
+                    } else placement
+                    Box(sizing) {
+                        WorkCard(it, app, layout = layout, knownAuthor = state.authorNames[it.authorKey]) {
+                            app.repo.seedPostPreview(it)
+                            onPost(it)
+                        }
                     }
                 }
                 item(span = { GridItemSpan(maxLineSpan) }) {
@@ -281,8 +290,14 @@ fun FeedScreen(
     val posts = remember(rawPosts, blockedKeys) { rawPosts.filterNot { it.authorKey in blockedKeys } }
     val entries = remember(posts, localActivities) { mergeActivityFeed(posts, localActivities) }
     val follows by app.follows.collectAsStateWithLifecycle()
+    val followedKeys = remember(follows) { follows.mapTo(HashSet(follows.size)) { it.key } }
     val authorsByKey = remember(follows) { follows.associateBy { it.key } }
-    val status by app.repo.feedStatus.collectAsStateWithLifecycle()
+    val statusRunning by remember(app.repo) {
+        app.repo.feedStatus.map { it.running }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(app.repo.feedStatus.value.running)
+    val statusError by remember(app.repo) {
+        app.repo.feedStatus.map { it.error }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(app.repo.feedStatus.value.error)
     val list = rememberLazyListState()
     LaunchedEffect(app, list) {
         app.scrollToTop.filter { it == 1 }.collectLatest {
@@ -309,18 +324,18 @@ fun FeedScreen(
                 Avatar(creator, Modifier.size(50.dp)); Text(creator.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp))
             } }
         }
-        PullToRefreshBox(isRefreshing = status.running, onRefresh = { app.refreshFeed() }, state = refresh, modifier = Modifier.weight(1f).clipToBounds(), indicator = {
-            FeedRefreshIndicator(status.running, { refresh.distanceFraction }, Modifier.align(Alignment.TopCenter))
+        PullToRefreshBox(isRefreshing = statusRunning, onRefresh = { app.refreshFeed() }, state = refresh, modifier = Modifier.weight(1f).clipToBounds(), indicator = {
+            FeedRefreshIndicator(statusRunning, { refresh.distanceFraction }, Modifier.align(Alignment.TopCenter))
         }) {
             LazyColumn(state = list, modifier = Modifier.fillMaxSize().testTag("feed_list")) {
                 item(key = "heading") { Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text("最近更新", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                    if (status.running && status.total > 0) Text("${status.checked}/${status.total}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    FeedRefreshProgress(app)
                 } }
-                if (status.error != null) item(key = "error") { StatusContent(false, status.error) { app.refreshFeed() } }
+                if (statusError != null) item(key = "error") { StatusContent(false, statusError) { app.refreshFeed() } }
                 val compact = compactFeed ?: false
                 if (entries.isEmpty()) item(key = "empty") {
-                    StatusContent(status.running || compactFeed == null, if (follows.isEmpty()) "关注作者后在这里查看动态" else "暂无动态")
+                    StatusContent(statusRunning || compactFeed == null, if (follows.isEmpty()) "关注作者后在这里查看动态" else "暂无动态")
                 } else items(entries, key = { it.key }, contentType = { it is ActivityFeedEntry.Local }) { entry ->
                     if (entry is ActivityFeedEntry.Local) {
                         LocalActivityCard(entry.activity, app, compact, { onLocalActivity(entry.activity) }) { localMenu(entry.activity) }
@@ -330,12 +345,25 @@ fun FeedScreen(
                     val author = authorsByKey[post.authorKey]
                     val name = author?.name?.ifBlank { post.user } ?: post.user
                     val time = displayTime(post.feedTimestamp)
-                    FeedWorkCard(post, name, time, compact, { onPost(post) },
+                    FeedWorkCard(post, name, time, compact, {
+                        app.repo.seedPostPreview(post, author)
+                        onPost(post)
+                    },
                         author?.let { creator -> { onAuthor(creator) } },
                         avatar = { Avatar(author, it) }) { WorkMenuButton(post, app) }
                 }
             }
         }
+    }
+}
+
+private val feedCoverRatios = android.util.LruCache<String, Float>(256)
+
+@Composable
+private fun FeedRefreshProgress(app: AppViewModel) {
+    val status by app.repo.feedStatus.collectAsStateWithLifecycle()
+    if (status.running && status.total > 0) {
+        Text("${status.checked}/${status.total}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -366,13 +394,19 @@ internal fun FeedWorkCard(
             Text(post.title.ifBlank { "无标题" }, maxLines = 3, overflow = TextOverflow.Ellipsis, fontSize = 15.sp,
                 modifier = Modifier.padding(vertical = 10.dp))
             if (coverModel != null || fixedCoverRatio != null && coverKey != null) {
-                var ratio by rememberSaveable(coverKey) { mutableFloatStateOf(1.6f) }
+                var ratio by rememberSaveable(coverKey) {
+                    mutableFloatStateOf(coverKey?.let { feedCoverRatios.get(it) } ?: 1.6f)
+                }
                 val frame = Modifier.fillMaxWidth().aspectRatio(fixedCoverRatio ?: ratio).clip(RoundedCornerShape(5.dp))
                 AsyncImage(coverModel, "作品封面",
                     if (coverModel == null) frame.background(MaterialTheme.colorScheme.surfaceVariant) else frame,
                     contentScale = if (fixedCoverRatio != null) ContentScale.Crop else ContentScale.Fit, onSuccess = { result ->
                         val size = result.painter.intrinsicSize
-                        if (fixedCoverRatio == null && size.width > 0 && size.height > 0) ratio = size.width / size.height
+                        if (fixedCoverRatio == null && size.width > 0 && size.height > 0) {
+                            val measured = size.width / size.height
+                            if (coverKey != null) feedCoverRatios.put(coverKey, measured)
+                            ratio = measured
+                        }
                     })
             }
         }

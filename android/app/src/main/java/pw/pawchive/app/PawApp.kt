@@ -311,14 +311,15 @@ private fun RootDestination(tab: Int, onSelect: (Int) -> Unit, icons: Navigation
     LaunchedEffect(pixels) { icons.request(pixels) }
     ReportDrawnWhen { images?.pixels == pixels }
     val density = LocalDensity.current
-    val imeBottom = WindowInsets.ime.getBottom(density)
+    val imeInsets = WindowInsets.ime
+    val imeHidden by remember(imeInsets, density) { derivedStateOf { imeInsets.getBottom(density) == 0 } }
     val barPixels = with(density) { ReferenceMetrics.BottomBarHeight.roundToPx() } + 1
     // Resolve both insets during layout, on the same frame as the system IME animation.
     // The outer Scaffold consumes system bars only; this root exclusively owns its IME inset.
-    val contentInsets = WindowInsets.ime.union(WindowInsets.navigationBars.add(WindowInsets(bottom = barPixels)))
+    val contentInsets = imeInsets.union(WindowInsets.navigationBars.add(WindowInsets(bottom = barPixels)))
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).testTag("root_destination_$tab")) {
         Box(Modifier.fillMaxSize().windowInsetsPadding(contentInsets)) { content() }
-        if (imeBottom == 0) Box(Modifier.align(Alignment.BottomCenter)) { BottomTabs(tab, images?.takeIf { it.pixels == pixels }, onSelect) }
+        if (imeHidden) Box(Modifier.align(Alignment.BottomCenter)) { BottomTabs(tab, images?.takeIf { it.pixels == pixels }, onSelect) }
     }
 }
 
@@ -349,7 +350,7 @@ private fun BottomTabs(selected: Int, images: NavigationBitmaps?, onSelect: (Int
 private fun MediaDestination(repo: PawRepository, service: String, user: String, id: String, content: @Composable (Post) -> Unit) {
     var post by remember { mutableStateOf<Post?>(null) }; var error by remember { mutableStateOf<String?>(null) }; var attempt by remember { mutableIntStateOf(0) }
     LaunchedEffect(service, user, id, attempt) {
-        runCatching { repo.cachedPosts("post:$service:$user:$id").firstOrNull() ?: repo.post(service, user, id) }
+        runCatching { repo.cachedPost(service, user, id) ?: repo.post(service, user, id) }
             .onSuccess { post = it }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; error = it.message }
     }
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {

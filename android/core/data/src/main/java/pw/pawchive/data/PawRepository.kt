@@ -24,7 +24,9 @@ import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.jsoup.Jsoup
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.TimeUnit
 import java.io.IOException
 import java.util.UUID
 
@@ -62,10 +64,36 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
                 db.execSQL("ALTER TABLE downloads ADD COLUMN archiveId TEXT")
                 db.execSQL("ALTER TABLE downloads ADD COLUMN archiveName TEXT")
             }
+        }, object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_creators_indexed` ON `creators` (`indexed`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_creators_favorited` ON `creators` (`favorited`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_creators_service` ON `creators` (`service`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_downloads_postKey_url` ON `downloads` (`postKey`, `url`)")
+            }
         }).build()
     val dao = db.dao()
     val publicClient by lazy { publicClient ?: siteClient() }
-    val api by lazy { pawApi(this.publicClient) }
+    val api by lazy { pawApi(this.publicClient.newBuilder().readTimeout(25, TimeUnit.SECONDS).build()) }
+    private val creatorCache = BoundedCache<String, Creator>(2_000)
+    private val missingAuthorCache = BoundedCache<String, Long>(256)
+    private val postCache = BoundedCache<String, Post>(64)
+    private val previewPostSeeds = BoundedCache<String, Pair<Post, Creator?>>(32)
+    private val creatorIndexVersion = AtomicLong(0)
+    private val hasCreatorsFlag = AtomicBoolean(false)
+    private val defaultAuthorPages = BoundedCache<SearchFilters, Pair<Long, List<Creator>>>(16)
+    private fun invalidateAuthorCaches() {
+        creatorIndexVersion.incrementAndGet()
+        defaultAuthorPages.clear()
+        missingAuthorCache.clear()
+    }
+    /** Seed lightweight in-memory preview data right before navigating to a detail screen. */
+    fun seedPostPreview(post: Post, creator: Creator? = null) {
+        val resolvedCreator = creator ?: creatorCache.get(post.authorKey)
+        previewPostSeeds.put(post.key, post to resolvedCreator)
+    }
+    fun peekPostPreview(service: String, user: String, id: String): Pair<Post, Creator?>? =
+        previewPostSeeds.get("$service:$user:$id")
     private val ascendingSearchRequests = AscendingSearchRequests()
     private val ascendingSearchApi by lazy {
         object : PawApi by api {
@@ -251,7 +279,33 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
     }.flowOn(Dispatchers.Default)
 
     suspend fun favoriteAuthorNames(authorKeys: Collection<String>): Map<String, String> =
-        authorKeys.distinct().chunked(400).flatMap { dao.creatorsByKey(it) }.associate { it.key to it.name }
+        cachedAuthors(authorKeys).mapValues { it.value.name }
+
+    suspend fun cachedAuthors(authorKeys: Collection<String>): Map<String, Creator> = withContext(Dispatchers.IO) {
+        val unique = authorKeys.distinct()
+        if (unique.isEmpty()) return@withContext emptyMap()
+        val result = HashMap<String, Creator>(unique.size)
+        val misses = ArrayList<String>()
+        for (key in unique) {
+            val hit = creatorCache.get(key)
+            if (hit != null) result[key] = hit else misses += key
+        }
+        if (misses.isNotEmpty()) {
+            misses.chunked(400).forEach { chunk ->
+                dao.creatorsByKey(chunk).forEach { row ->
+                    val creator = wireJson.decodeFromString<Creator>(row.payload)
+                    creatorCache.put(row.key, creator)
+                    result[row.key] = creator
+                }
+            }
+        }
+        result
+    }
+
+    suspend fun hasCreatorIndex(): Boolean = withContext(Dispatchers.IO) {
+        if (hasCreatorsFlag.get()) return@withContext true
+        (dao.creatorCount() > 0).also { if (it) hasCreatorsFlag.set(true) }
+    }
     fun blockedAuthors(): Flow<List<Creator>> = account.flatMapLatest { state -> dao.watchCollection(state.owner, "blocked").map { rows -> rows.map { row ->
         // 0.1.6 stored a representative post under the author key. Read it as an author.
         val json = wireJson.parseToJsonElement(row.payload).jsonObject
@@ -268,15 +322,33 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
     suspend fun localCollection(kind: String, post: Post, selected: Boolean) {
         require(kind == "later" || kind == "blocked")
         if (kind == "blocked") {
-            val creator = dao.creator(post.authorKey)?.let { wireJson.decodeFromString<Creator>(it.payload) } ?: Creator(post.user, post.service, post.user)
+            val creator = cachedAuthors(listOf(post.authorKey))[post.authorKey] ?: Creator(post.user, post.service, post.user)
             blockAuthor(creator, selected); return
         }
-        val key = if (kind == "blocked") post.authorKey else post.key
         val owner = account.value.owner
-        if (selected) dao.collect(CollectionRow(owner, kind, key, System.currentTimeMillis(), wireJson.encodeToString(post.compact())))
-        else dao.uncollect(owner, kind, key)
+        if (selected) dao.collect(CollectionRow(owner, kind, post.key, System.currentTimeMillis(), wireJson.encodeToString(post.compact())))
+        else dao.uncollect(owner, kind, post.key)
     }
-    fun feed(): Flow<List<Post>> = account.flatMapLatest { dao.watchPosts("${it.owner}:feed").map { rows -> rows.map { wireJson.decodeFromString<Post>(it.payload) }.sortedByDescending { it.feedTimestamp } } }.flowOn(Dispatchers.Default)
+    fun feed(): Flow<List<Post>> = account.flatMapLatest { state ->
+        val rows = dao.watchPosts("${state.owner}:feed")
+        var parsed = emptyMap<String, Pair<String, Post>>()
+        rows.map { list ->
+            val next = HashMap<String, Pair<String, Post>>(list.size)
+            var sorted = true
+            var previousTime = Long.MAX_VALUE
+            val decoded = list.map { row ->
+                val entry = parsed[row.key]?.takeIf { it.first == row.payload }
+                    ?: (row.payload to wireJson.decodeFromString<Post>(row.payload))
+                next[row.key] = entry
+                val time = entry.second.feedTimestamp
+                if (time > previousTime) sorted = false
+                previousTime = time
+                entry.second
+            }
+            parsed = next
+            if (sorted) decoded else decoded.sortedByDescending { it.feedTimestamp }
+        }
+    }.flowOn(Dispatchers.Default)
     suspend fun cachedPosts(scope: String): List<Post> = withContext(Dispatchers.Default) { dao.posts(scope).map { wireJson.decodeFromString<Post>(it.payload) } }
     private suspend fun cachedDownloadPosts(key: String): List<Post> {
         val parts = key.split(':', limit = 3)
@@ -496,11 +568,20 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
                 if (response.code != 304) {
                     response.requireSuccess()
                     val sequence = wireJson.decodeToSequence<Creator>(response.body!!.byteStream(), DecodeSequenceMode.ARRAY_WRAPPED)
+                    var anyChanged = false
                     sequence.chunked(500).forEach { chunk ->
                         currentCoroutineContext().ensureActive()
                         val existing = dao.creatorsByKey(chunk.map { it.key }).associateBy { it.key }
-                        val changed = chunk.map { it.creatorRow() }.filter { existing[it.key] != it }
-                        if (changed.isNotEmpty()) dao.creators(changed)
+                        val changed = chunk.map { it to it.creatorRow() }.filter { existing[it.second.key] != it.second }
+                        if (changed.isNotEmpty()) {
+                            dao.creators(changed.map { it.second })
+                            changed.forEach { (creator, _) -> creatorCache.put(creator.key, creator) }
+                            anyChanged = true
+                        }
+                    }
+                    if (anyChanged) {
+                        hasCreatorsFlag.set(true)
+                        invalidateAuthorCaches()
                     }
                     response.header("Last-Modified")?.let { dao.metadata(Metadata("index.modified", it)) }
                 }
@@ -534,6 +615,7 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
                 }
                 dao.metadata(Metadata("index.sort-fields", "2"))
             }
+            invalidateAuthorCaches()
         }
         if (filters.ai != "all" && System.currentTimeMillis() - (dao.metadata("creator.ai.checked")?.toLongOrNull() ?: 0) > 86_400_000) {
             val tagged = publicClient.newCall(Request.Builder().url("$SITE/api/v1/creators?only=ai").build()).await().requireSuccess().use {
@@ -544,18 +626,40 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
                 dao.metadata(tagged.map { Metadata("creator.ai:${it.key}", "1") })
                 dao.metadata(Metadata("creator.ai.checked", System.currentTimeMillis().toString()))
             }
+            invalidateAuthorCaches()
         }
     } }
     suspend fun searchAuthors(query: String, offset: Int = 0, filters: SearchFilters = SearchFilters()): List<Creator> = withContext(Dispatchers.IO) {
-        val escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        val args = mutableListOf<Any>("%$escaped%")
-        val where = StringBuilder("name LIKE ? ESCAPE '\\'")
-        if (filters.service != "all") { where.append(" AND service = ?"); args += filters.service }
-        if (filters.ai != "all") where.append(" AND ${if (filters.ai == "hide") "NOT " else ""}EXISTS (SELECT 1 FROM metadata m WHERE m.`key` = 'creator.ai:' || creators.`key`)")
+        val cacheKey = filters.takeIf { query.isEmpty() && offset == 0 }
+        val version = creatorIndexVersion.get()
+        if (cacheKey != null) {
+            defaultAuthorPages.get(cacheKey)?.takeIf { it.first == version }?.second?.let { return@withContext it }
+        }
+        val args = mutableListOf<Any>()
+        val conditions = mutableListOf<String>()
+        if (query.isNotEmpty()) {
+            val escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            conditions += "name LIKE ? ESCAPE '\\'"
+            args += "%$escaped%"
+        }
+        if (filters.service != "all") {
+            conditions += "service = ?"
+            args += filters.service
+        }
+        if (filters.ai != "all") {
+            conditions += "${if (filters.ai == "hide") "NOT " else ""}EXISTS (SELECT 1 FROM metadata m WHERE m.`key` = 'creator.ai:' || creators.`key`)"
+        }
+        val whereClause = if (conditions.isEmpty()) "" else "WHERE ${conditions.joinToString(" AND ")} "
         val column = when (filters.sort) { "updated" -> "updated"; "indexed" -> "indexed"; "hot" -> "favorited"; else -> "name COLLATE NOCASE" }
         val direction = if (filters.order == "desc") "DESC" else "ASC"
         args += offset
-        dao.filterCreators(SimpleSQLiteQuery("SELECT * FROM creators WHERE `key` IN (SELECT `key` FROM creators WHERE $where ORDER BY $column $direction, name COLLATE NOCASE ASC, `key` ASC LIMIT 50 OFFSET ?) ORDER BY $column $direction, name COLLATE NOCASE ASC, `key` ASC", args.toTypedArray())).map { wireJson.decodeFromString(it.payload) }
+        val result = dao.filterCreators(SimpleSQLiteQuery("SELECT * FROM creators WHERE `key` IN (SELECT `key` FROM creators ${whereClause}ORDER BY $column $direction, name COLLATE NOCASE ASC, `key` ASC LIMIT 50 OFFSET ?) ORDER BY $column $direction, name COLLATE NOCASE ASC, `key` ASC", args.toTypedArray())).map { row ->
+            wireJson.decodeFromString<Creator>(row.payload).also { creatorCache.put(row.key, it) }
+        }
+        if (cacheKey != null && version == creatorIndexVersion.get()) {
+            defaultAuthorPages.put(cacheKey, version to result)
+        }
+        result
     }
     suspend fun cachedWorkPage(cache: String): CachedWorkPage? = withContext(Dispatchers.IO) {
         val cursor = dao.metadata("search.page:$cache")?.let { runCatching { wireJson.decodeFromString<SearchPageCursor>(it) }.getOrNull() } ?: return@withContext null
@@ -565,9 +669,8 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
     }
     suspend fun storeWorkPage(cache: String, page: WorkSearchPage) = withContext(Dispatchers.IO) { db.withTransaction {
         val unique = page.rawPosts.distinctBy { it.key }.map { it.compact() }
-        storePosts(cache, unique)
-        // Search relevance/order belongs to the server, not publication timestamps.
-        dao.posts(unique.mapIndexed { index, post -> PostRow(cache, post.key, -index.toLong(), wireJson.encodeToString(post)) })
+        // Search relevance/order belongs to the server, not publication timestamps. Write once.
+        storePosts(cache, unique) { index, _ -> -index.toLong() }
         dao.metadata(Metadata("search.page:$cache", wireJson.encodeToString(
             SearchPageCursor(page.nextOffset, page.more, System.currentTimeMillis(), unique.size, page.ascending)
         )))
@@ -589,9 +692,8 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
                     response.requireSuccess().body!!.string()
                 }
             }
-            val text = Jsoup.parse(html).text()
-            Regex("Showing\\s+[\\d,]+\\s*-\\s*[\\d,]+\\s+of\\s+([\\d,]+)", RegexOption.IGNORE_CASE).find(text)?.groupValues?.get(1)?.replace(",", "")?.toIntOrNull()
-                ?: if (Regex("No posts|No results", RegexOption.IGNORE_CASE).containsMatchIn(text)) 0 else throw IOException("网站暂未提供结果总数，无法全局升序，请重试")
+            parseResultTotal(html)?.takeIf { it <= Int.MAX_VALUE }?.toInt()
+                ?: throw IOException("网站暂未提供结果总数，无法全局升序，请重试")
         }
     }
 
@@ -614,11 +716,17 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
                 file = path.takeIf { it.startsWith('/') }?.let { RemoteFile(it.substringAfterLast('/'), it) })
         }
         require(posts.isNotEmpty() || offset > 0) { "热门列表暂不可用" }
-        db.withTransaction {
-            val all = if (offset == 0) posts else (dao.postPage(cache, 0, offset).map { wireJson.decodeFromString<Post>(it.payload) } + posts).distinctBy { it.key }
-            dao.clearPosts(cache)
-            dao.posts(all.mapIndexed { index, post -> PostRow(cache, post.key, -index.toLong(), wireJson.encodeToString(post)) })
-            if (offset == 0) dao.metadata(Metadata("popular.checked", System.currentTimeMillis().toString()))
+        scope.launch(Dispatchers.IO) {
+            db.withTransaction {
+                if (offset == 0) {
+                    dao.clearPosts(cache)
+                    dao.posts(posts.mapIndexed { index, post -> PostRow(cache, post.key, -index.toLong(), wireJson.encodeToString(post)) })
+                    dao.metadata(Metadata("popular.checked", System.currentTimeMillis().toString()))
+                } else if (posts.isNotEmpty()) {
+                    // Append only the new slice instead of reading/rewriting all prior pages.
+                    dao.posts(posts.mapIndexed { index, post -> PostRow(cache, post.key, -(offset + index).toLong(), wireJson.encodeToString(post)) })
+                }
+            }
         }
         posts
     }
@@ -654,24 +762,76 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
 
     suspend fun author(service: String, user: String): Creator = withContext(Dispatchers.IO) {
         val key = "$service:$user"
+        creatorCache.get(key)?.let { return@withContext it }
+        missingAuthorCache.get(key)?.let { failedAt ->
+            if (System.currentTimeMillis() - failedAt in 0L until 300_000L) {
+                throw IOException("作者信息暂不可用")
+            }
+        }
         profileLocks[(key.hashCode() and Int.MAX_VALUE) % profileLocks.size].withLock {
-            dao.creator(key)?.let { wireJson.decodeFromString<Creator>(it.payload) }
-                ?: profileGate.withPermit { api.author(service, user) }.also { dao.creators(listOf(it.creatorRow())) }
+            creatorCache.get(key)?.let { return@withLock it }
+            val loaded = dao.creator(key)?.let { wireJson.decodeFromString<Creator>(it.payload) }
+                ?: try {
+                    profileGate.withPermit { api.author(service, user) }.also { dao.creators(listOf(it.creatorRow())) }
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    // Negative-cache failures briefly so fast scrolling never re-hammers missing creators.
+                    missingAuthorCache.put(key, System.currentTimeMillis())
+                    throw e
+                }
+            creatorCache.put(key, loaded)
+            loaded
+        }
+    }
+    private val postFetchTime = BoundedCache<String, Long>(64)
+    fun memoryCachedPost(service: String, user: String, id: String): Post? = postCache.get("$service:$user:$id")
+    fun isPostFresh(service: String, user: String, id: String, maxAgeMs: Long = 60_000L): Boolean {
+        val checked = postFetchTime.get("$service:$user:$id") ?: return false
+        return System.currentTimeMillis() - checked in 0L until maxAgeMs
+    }
+    suspend fun cachedPost(service: String, user: String, id: String): Post? = withContext(Dispatchers.IO) {
+        val postKey = "$service:$user:$id"
+        postCache.get(postKey)?.let { return@withContext it }
+        dao.posts("post:$postKey").firstOrNull()?.let { row ->
+            wireJson.decodeFromString<Post>(row.payload).also { postCache.put(postKey, it) }
         }
     }
     suspend fun post(service: String, user: String, id: String): Post = withContext(Dispatchers.IO) {
-        val cacheScope = "post:$service:$user:$id"
-        try { api.post(service, user, id).also { storePosts(cacheScope, listOf(it)) } }
-        catch (e: Exception) { if (e is CancellationException) throw e; dao.posts(cacheScope).firstOrNull()?.let { wireJson.decodeFromString(it.payload) } ?: throw e }
+        val postKey = "$service:$user:$id"
+        val cacheScope = "post:$postKey"
+        try {
+            api.post(service, user, id).also {
+                postCache.put(postKey, it)
+                postFetchTime.put(postKey, System.currentTimeMillis())
+                // Persist asynchronously so detail content renders without waiting on Room trims.
+                scope.launch(Dispatchers.IO) {
+                    runCatching { storePosts(cacheScope, listOf(it)) }
+                }
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            cachedPost(service, user, id) ?: throw e
+        }
     }
-    suspend fun storePosts(scope: String, posts: List<Post>) = db.withTransaction {
+    suspend fun storePosts(
+        scope: String,
+        posts: List<Post>,
+        timeOf: (Int, Post) -> Long = { _, post -> if (scope.endsWith(":feed")) post.feedTimestamp else post.timestamp },
+    ) = db.withTransaction {
         dao.clearPosts(scope)
-        dao.posts(posts.map { PostRow(scope, it.key, if (scope.endsWith(":feed")) it.feedTimestamp else it.timestamp, wireJson.encodeToString(it)) })
+        if (posts.isNotEmpty()) {
+            dao.posts(posts.mapIndexed { index, post -> PostRow(scope, post.key, timeOf(index, post), wireJson.encodeToString(post)) })
+        }
         dao.metadata(Metadata("cache.access:$scope", System.currentTimeMillis().toString()))
-        dao.trimCaches("post:%", "cache.access:post:%", 200)
-        dao.trimCaches("public:home:%", "cache.access:public:home:%", 10)
-        dao.trimCaches("public:author:%", "cache.access:public:author:%", 30)
-        dao.trimCaches("%:feed", "cache.access:%:feed", 3)
+        trimCachesFor(scope)
+    }
+    private suspend fun trimCachesFor(scope: String) {
+        when {
+            scope.startsWith("post:") -> dao.trimCaches("post:%", "cache.access:post:%", 200)
+            scope.startsWith("public:home:") -> dao.trimCaches("public:home:%", "cache.access:public:home:%", 10)
+            scope.startsWith("public:author:") -> dao.trimCaches("public:author:%", "cache.access:public:author:%", 30)
+            scope.endsWith(":feed") -> dao.trimCaches("%:feed", "cache.access:%:feed", 3)
+        }
         dao.trimCacheMetadata()
     }
 
@@ -810,4 +970,14 @@ class PawRepository(private val context: Context, private val scope: CoroutineSc
         deleted.forEach { persisted.remove(it) }
         changed.forEach { persisted[it.key] = it }
     }
+}
+
+/** Thread-safe pure-Kotlin LRU cache so core repositories stay JVM-testable. */
+internal class BoundedCache<K, V>(private val maxEntries: Int) {
+    private val map = object : LinkedHashMap<K, V>(minOf(maxEntries, 32), 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean = size > maxEntries
+    }
+    @Synchronized fun get(key: K): V? = map[key]
+    @Synchronized fun put(key: K, value: V) { map[key] = value }
+    @Synchronized fun clear() { map.clear() }
 }

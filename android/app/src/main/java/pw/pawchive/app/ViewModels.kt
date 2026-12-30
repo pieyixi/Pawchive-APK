@@ -22,20 +22,20 @@ class AppViewModel(val repo: PawRepository) : ViewModel() {
     }
     val follows = repo.followed().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     fun unblock(author: Creator) = action("block:${author.key}") { repo.blockAuthor(author, false); messages.emit("已取消屏蔽") }
-    val favoriteLibrary = repo.favoriteLibrary().stateIn(viewModelScope, SharingStarted.Eagerly, FavoriteLibrary())
+    val favoriteLibrary = repo.favoriteLibrary().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), FavoriteLibrary())
     val favorites = favoriteLibrary.map { it.entries.map(FavoriteEntry::post) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
-    val history = repo.collected("history").stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val history = repo.collected("history").stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val localAuthorNames = combine(history, later, follows) { history, later, follows ->
         val cached = repo.favoriteAuthorNames((history + later).map(Post::authorKey))
         cached + follows.associate { it.key to it.name }
-    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
     val feed = repo.feed().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val transfers = repo.dao.downloads().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val downloadWorks = repo.dao.downloadWorks().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    val downloadWorkOrder = repo.downloadWorkOrder.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val downloadWorkOrder = repo.downloadWorkOrder.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     internal val downloadLibrary = combine(repo.dao.downloads(), repo.dao.downloadWorks(), downloadWorkOrder, ::buildDownloadLibrary)
-        .flowOn(Dispatchers.Default).distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, DownloadLibrary())
+        .flowOn(Dispatchers.Default).distinctUntilChanged().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DownloadLibrary())
     fun reorderDownloadWorks(keys: List<String>) = action { repo.setDownloadWorkOrder(keys) }
     val deleteArchiveAfterExtract = repo.deleteArchiveAfterExtract.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
     val messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
@@ -101,7 +101,7 @@ class AppViewModel(val repo: PawRepository) : ViewModel() {
     }
 }
 
-data class HomeState(val creators: List<Creator> = emptyList(), val posts: List<Post> = emptyList(), val loading: Boolean = false, val more: Boolean = true, val error: String? = null)
+data class HomeState(val creators: List<Creator> = emptyList(), val posts: List<Post> = emptyList(), val authorNames: Map<String, String> = emptyMap(), val loading: Boolean = false, val more: Boolean = true, val error: String? = null)
 @OptIn(FlowPreview::class)
 class HomeViewModel(
     private val repo: PawRepository,
@@ -121,6 +121,9 @@ class HomeViewModel(
     private var offset = 0
     private var ascendingCursor: AscendingWorkCursor? = null
     private var requestId = 0L
+    private val inMemoryPages = object : LinkedHashMap<String, CachedWorkPage>(10, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedWorkPage>?): Boolean = size > 10
+    }
     init {
         if (initialCategory == 1) viewModelScope.launch {
             combine(repo.hideMediaLessWorks, repo.hideSuspectedNovels, ::Pair).distinctUntilChanged().drop(1).collect {
@@ -141,7 +144,7 @@ class HomeViewModel(
                     requestId++
                     request?.cancel()
                     state.value = state.value.copy(loading = true, error = null)
-                    debounceJob = viewModelScope.launch { delay(250); load(false) }
+                    debounceJob = viewModelScope.launch { delay(100); load(false) }
                 }
                 else load(false)
             }
@@ -176,7 +179,7 @@ class HomeViewModel(
             try {
                 if (type == 0) {
                     // Local sorts never wait on a full-site index download.
-                    if (repo.dao.creatorCount() == 0) repo.refreshCreatorIndex()
+                    if (!repo.hasCreatorIndex()) repo.refreshCreatorIndex()
                     repo.prepareAuthorFilters(options)
                     val batch = repo.searchAuthors(q, offset, options)
                     if (token == requestId) { state.value = HomeState(creators = if (append) (state.value.creators + batch).distinctBy { it.key } else batch, more = batch.size == 50); offset += batch.size }
@@ -196,13 +199,35 @@ class HomeViewModel(
                     val hideNovels = !popular && repo.hideSuspectedNovels.first()
                     val cache = if (popular) "public:home:popular" else "public:home:$q:${wireJson.encodeToString(options)}"
                     if (!append) state.value = HomeState(loading = true)
+                    val emittedKeys = if (append) state.value.posts.mapTo(HashSet(state.value.posts.size + 50), Post::key) else HashSet()
                     suspend fun accept(posts: List<Post>): Int {
                         val candidates = posts.visibleWorks(mediaOnly)
-                        fun publish(chunk: List<Post>) {
+                        suspend fun publish(chunk: List<Post>) {
                             if (token != requestId) return
-                            state.update { it.copy(posts = (it.posts + chunk).distinctBy(Post::key)) }
+                            val fresh = chunk.filter { emittedKeys.add(it.key) }
+                            if (fresh.isEmpty()) return
+                            val resolved = repo.cachedAuthors(fresh.map(Post::authorKey))
+                                .mapValues { (_, creator) -> creator.name.ifBlank { creator.id } }
+                            if (token != requestId) return
+                            state.update {
+                                it.copy(
+                                    posts = it.posts + fresh,
+                                    authorNames = if (resolved.isEmpty()) it.authorNames else it.authorNames + resolved,
+                                )
+                            }
                         }
-                        return if (hideNovels) repo.filterSearchNovels(candidates, ::publish) else {
+                        return if (hideNovels) {
+                            val prefetched = repo.cachedAuthors(candidates.map(Post::authorKey))
+                                .mapValues { (_, creator) -> creator.name.ifBlank { creator.id } }
+                            if (prefetched.isNotEmpty() && token == requestId) {
+                                state.update { it.copy(authorNames = it.authorNames + prefetched) }
+                            }
+                            repo.filterSearchNovels(candidates) { chunk ->
+                                if (token != requestId) return@filterSearchNovels
+                                val fresh = chunk.filter { emittedKeys.add(it.key) }
+                                if (fresh.isNotEmpty()) state.update { it.copy(posts = it.posts + fresh) }
+                            }
+                        } else {
                             publish(candidates.map(Post::compact))
                             candidates.size
                         }
@@ -210,7 +235,8 @@ class HomeViewModel(
                     var cachedFallback = emptyList<Post>()
                     var firstNetworkPage = !append
                     if (!append || popular) {
-                        val cachedPage = if (popular) repo.cachedPopularPage(offset) else repo.cachedWorkPage(cache)
+                        val memHit = if (!append && !popular && !force) inMemoryPages[cache] else null
+                        val cachedPage = memHit ?: if (popular) repo.cachedPopularPage(offset) else repo.cachedWorkPage(cache)
                         val cached = cachedPage?.page?.rawPosts ?: repo.cachedPosts(cache)
                         if (token != requestId) return@launch
                         if ((cachedPage != null && !popular) || cached.isNotEmpty()) {
@@ -251,7 +277,10 @@ class HomeViewModel(
                             throw e
                         }
                         if (token != requestId) return@launch
-                        if (firstNetworkPage && !hideNovels) state.update { it.copy(posts = emptyList()) }
+                        if (firstNetworkPage && !hideNovels) {
+                            emittedKeys.clear()
+                            state.update { it.copy(posts = emptyList(), authorNames = emptyMap()) }
+                        }
                         val accepted = accept(batch.rawPosts)
                         if (token != requestId) return@launch
                         fetched += batch.rawPosts
@@ -261,7 +290,13 @@ class HomeViewModel(
                         firstNetworkPage = false
                         if (!more || accepted > 0) break
                     }
-                    if (!append && !popular && !cacheHit) repo.storeWorkPage(cache, WorkSearchPage(fetched, cursor, more, ascending))
+                    if (!append && !popular && !cacheHit) {
+                        val stored = WorkSearchPage(fetched, cursor, more, ascending)
+                        inMemoryPages[cache] = CachedWorkPage(stored, System.currentTimeMillis())
+                        viewModelScope.launch(Dispatchers.IO) {
+                            runCatching { repo.storeWorkPage(cache, stored) }
+                        }
+                    }
                     if (token != requestId) return@launch
                     offset = cursor
                     ascendingCursor = ascending
@@ -351,9 +386,17 @@ class AuthorViewModel(private val repo: PawRepository, val service: String, val 
         }
     }
 }
-data class DetailState(val post: Post? = null, val creator: Creator? = null, val error: String? = null)
+data class DetailState(val post: Post? = null, val creator: Creator? = null, val error: String? = null, val refreshing: Boolean = false)
 class DetailViewModel(private val repo: PawRepository, val service: String, val user: String, val id: String) : ViewModel() {
-    val state = MutableStateFlow(DetailState())
+    private val seed = repo.peekPostPreview(service, user, id)
+    private val fullMemory = repo.memoryCachedPost(service, user, id)
+    val state = MutableStateFlow(
+        DetailState(
+            post = fullMemory ?: seed?.first,
+            creator = seed?.second,
+            refreshing = !repo.isPostFresh(service, user, id),
+        )
+    )
     private var request: Job? = null
     private var historyRecorded = false
     init { load() }
@@ -361,6 +404,7 @@ class DetailViewModel(private val repo: PawRepository, val service: String, val 
         if (historyRecorded) return
         historyRecorded = true
         viewModelScope.launch {
+            delay(300) // Avoid competing with first-frame DB/network work during detail slide-in.
             val owner = repo.account.first { !it.restoring }.owner
             try { repo.history(post, owner) }
             catch (e: Exception) {
@@ -369,29 +413,58 @@ class DetailViewModel(private val repo: PawRepository, val service: String, val 
             }
         }
     }
-    fun load() {
+    fun load(force: Boolean = false) {
         if (request?.isActive == true) return
+        if (!force && fullMemory != null && repo.isPostFresh(service, user, id) && state.value.post != null && state.value.creator != null) {
+            recordHistory(state.value.post!!)
+            state.update { it.copy(refreshing = false, error = null) }
+            return
+        }
         request = viewModelScope.launch {
-            state.value = state.value.copy(error = null)
+            state.update { it.copy(error = null, refreshing = true) }
             try {
-                val cached = repo.cachedPosts("post:$service:$user:$id").firstOrNull()
-                if (cached != null) {
-                    state.value = state.value.copy(post = cached)
-                    recordHistory(cached)
+                val memoryPost = repo.memoryCachedPost(service, user, id)
+                if (memoryPost != null) {
+                    state.update { it.copy(post = memoryPost) }
+                    recordHistory(memoryPost)
+                    if (!force && repo.isPostFresh(service, user, id)) {
+                        if (state.value.creator == null) {
+                            withTimeoutOrNull(8_000) {
+                                try { repo.author(service, user) }
+                                catch (e: Exception) { if (e is CancellationException) throw e; null }
+                            }?.let { creator -> state.update { it.copy(creator = creator) } }
+                        }
+                        state.update { it.copy(refreshing = false) }
+                        return@launch
+                    }
                 }
-                val post = withTimeoutOrNull(20_000) { repo.post(service, user, id) }
-                    ?: throw java.io.IOException("作品加载超时，请重试")
-                // The author's profile should not block access to the work or media.
-                state.value = state.value.copy(post = post)
-                recordHistory(post)
-                val creator = withTimeoutOrNull(8_000) {
-                    try { repo.author(service, user) }
-                    catch (e: Exception) { if (e is CancellationException) throw e; null }
+                coroutineScope {
+                    var networkWon = false
+                    // Start Room cache hydration and network fetch in parallel so slow disk never delays the request.
+                    val cachedJob = if (memoryPost != null) null else launch {
+                        val cached = repo.cachedPost(service, user, id) ?: return@launch
+                        if (!networkWon) {
+                            state.update { it.copy(post = cached) }
+                            recordHistory(cached)
+                        }
+                    }
+                    val creatorJob = if (state.value.creator != null) null else async {
+                        withTimeoutOrNull(8_000) {
+                            try { repo.author(service, user) }
+                            catch (e: Exception) { if (e is CancellationException) throw e; null }
+                        }?.let { creator -> state.update { it.copy(creator = creator) } }
+                    }
+                    val post = withTimeoutOrNull(20_000) { repo.post(service, user, id) }
+                        ?: throw java.io.IOException("作品加载超时，请重试")
+                    networkWon = true
+                    cachedJob?.cancel()
+                    state.update { it.copy(post = post, refreshing = false) }
+                    recordHistory(post)
+                    creatorJob?.await()
                 }
-                if (creator != null) state.value = state.value.copy(creator = creator)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                state.value = state.value.copy(error = e.message ?: "加载失败")
+                state.update { it.copy(error = e.message ?: "加载失败", refreshing = false) }
             }
         }
     }

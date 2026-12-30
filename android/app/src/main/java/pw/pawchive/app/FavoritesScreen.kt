@@ -25,9 +25,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import pw.pawchive.data.FavoriteEntry
 import pw.pawchive.data.DefaultFavoriteFolder
 import pw.pawchive.data.HomeWorkLayout
@@ -119,8 +121,13 @@ internal fun FavoritesScreen(
             }
         }
     }
-    val matching = remember(works, authorNames, query) {
-        if (query.isBlank()) works else works.filter { favoriteMatches(query, it.post, authorNames[it.post.authorKey]) }
+    val matching by produceState(works, works, authorNames, query) {
+        value = if (query.isBlank()) works else withContext(Dispatchers.Default) {
+            val tokens = favoriteQueryTokens(query)
+            if (tokens.isEmpty()) works else works.filter {
+                favoriteMatchesTokens(tokens, it.post, authorNames[it.post.authorKey])
+            }
+        }
     }
 
     Page(folder?.name ?: "我的收藏", ::back, actions = {
@@ -174,7 +181,10 @@ internal fun FavoritesScreen(
                 FavoriteWorkList(
                     app, matching, managing, selected, Modifier.weight(1f),
                     emptyMessage = if (query.isBlank()) "收藏夹还没有作品" else "没有匹配的收藏",
-                    onOpen = openPost,
+                    onOpen = {
+                        app.repo.seedPostPreview(it)
+                        openPost(it)
+                    },
                     onSelect = ::select,
                     onLongPress = if (folderId != null) ::select else null,
                     onOrder = { if (folderId != null) app.reorderFavorites(owner, folderId, it) },
@@ -237,13 +247,18 @@ internal fun FavoritesScreen(
 private fun normalizedFavoriteText(text: String) =
     Normalizer.normalize(text, Normalizer.Form.NFKC).lowercase(Locale.ROOT).filter(Char::isLetterOrDigit)
 
-internal fun favoriteMatches(query: String, post: Post, authorName: String?): Boolean {
-    val tokens = Normalizer.normalize(query, Normalizer.Form.NFKC).split(Regex("\\s+"))
+internal fun favoriteQueryTokens(query: String): List<String> =
+    Normalizer.normalize(query, Normalizer.Form.NFKC).split(Regex("\\s+"))
         .map(::normalizedFavoriteText).filter(String::isNotBlank)
+
+internal fun favoriteMatchesTokens(tokens: List<String>, post: Post, authorName: String?): Boolean {
     val title = normalizedFavoriteText(post.title)
     val author = normalizedFavoriteText(authorName.orEmpty() + " " + post.user)
     return tokens.all { token -> token in title || token in author || approximateFavoriteMatch(title, token) || approximateFavoriteMatch(author, token) }
 }
+
+internal fun favoriteMatches(query: String, post: Post, authorName: String?): Boolean =
+    favoriteMatchesTokens(favoriteQueryTokens(query), post, authorName)
 
 private fun approximateFavoriteMatch(text: String, query: String): Boolean {
     if (query.length < 3) return false

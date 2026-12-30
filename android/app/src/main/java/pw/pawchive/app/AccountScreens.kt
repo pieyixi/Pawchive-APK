@@ -79,9 +79,12 @@ fun CollectionScreen(kind: String, app: AppViewModel, back: () -> Unit, author: 
     val posts = if (kind == "history") history else later
     val authorsByKey = remember(follows) { follows.associateBy(Creator::key) }
     val authorNames by app.localAuthorNames.collectAsStateWithLifecycle()
-    val matching = remember(posts, query, authorsByKey, authorNames) {
-        if (query.isBlank()) posts else posts.filter { item ->
-            favoriteMatches(query, item, authorsByKey[item.authorKey]?.name ?: authorNames[item.authorKey])
+    val matching by produceState(posts, posts, query, authorsByKey, authorNames) {
+        value = if (query.isBlank()) posts else withContext(Dispatchers.Default) {
+            val tokens = favoriteQueryTokens(query)
+            if (tokens.isEmpty()) posts else posts.filter { item ->
+                favoriteMatchesTokens(tokens, item, authorsByKey[item.authorKey]?.name ?: authorNames[item.authorKey])
+            }
         }
     }
     val visible = remember(matching) { matching.mapTo(linkedSetOf(), Post::key) }
@@ -113,7 +116,10 @@ fun CollectionScreen(kind: String, app: AppViewModel, back: () -> Unit, author: 
                     WorkCard(item, app, showMenu = !managing, layout = HomeWorkLayout.SIDE_COVER,
                         knownAuthor = authorsByKey[item.authorKey]?.name ?: authorNames[item.authorKey],
                         selected = (item.key in selected).takeIf { managing }, onLongPress = { select(item.key) }) {
-                        if (managing) select(item.key) else post(item)
+                        if (managing) select(item.key) else {
+                            app.repo.seedPostPreview(item, authorsByKey[item.authorKey])
+                            post(item)
+                        }
                     }
                 }
             } else {

@@ -28,13 +28,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
+import coil3.request.Disposable
+import coil3.request.ImageRequest
 import pw.pawchive.data.*
 import pw.pawchive.media.PreviewImage
 import java.text.SimpleDateFormat
@@ -342,6 +346,60 @@ private fun WorkCover(post: Post, modifier: Modifier, selected: Boolean? = null,
         if (selected != null) BulkCheckMark(selected, Modifier.align(Alignment.TopStart).padding(5.dp))
     }
 }
+internal fun paginationLeadCount(layout: HomeWorkLayout): Int = when (layout) {
+    HomeWorkLayout.TWO_COLUMNS -> 16
+    HomeWorkLayout.SIDE_COVER -> 12
+    HomeWorkLayout.LARGE_COVER -> 8
+}
+
+/** Warm upcoming thumbnail URLs only (never originals) with cancellation for skipped items. */
+@Composable
+internal fun PrefetchWorkCovers(posts: List<Post>, grid: LazyGridState, count: Int = 8, indexOffset: Int = 0) {
+    val context = LocalContext.current
+    val range by remember(grid) {
+        derivedStateOf {
+            val info = grid.layoutInfo.visibleItemsInfo
+            if (info.isEmpty()) -1 to -1 else info.first().index to info.last().index
+        }
+    }
+    val active = remember(posts) { HashMap<Int, Disposable>() }
+    DisposableEffect(posts) {
+        onDispose {
+            active.values.forEach(Disposable::dispose)
+            active.clear()
+        }
+    }
+    LaunchedEffect(posts, range, indexOffset) {
+        val (firstVisible, lastVisible) = range
+        if (lastVisible < 0 || posts.isEmpty()) return@LaunchedEffect
+        val minKeep = (firstVisible - indexOffset - 2).coerceAtLeast(0)
+        val maxKeep = (lastVisible - indexOffset + count + 2).coerceAtMost(posts.lastIndex)
+        val iterator = active.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.key < minKeep || entry.key > maxKeep) {
+                entry.value.dispose()
+                iterator.remove()
+            }
+        }
+        // Small debounce avoids queueing wasted downloads during rapid flings.
+        kotlinx.coroutines.delay(45)
+        val loader = SingletonImageLoader.get(context)
+        val itemSize = grid.layoutInfo.visibleItemsInfo.firstOrNull { it.contentType == "work" }?.size
+        val start = (lastVisible - indexOffset + 1).coerceAtLeast(0)
+        val end = (start + count).coerceAtMost(posts.size)
+        for (i in start until end) {
+            if (i in active) continue
+            val url = posts[i].cover?.thumbnail ?: continue
+            val builder = ImageRequest.Builder(context).data(url)
+            if (itemSize != null && itemSize.width > 0 && itemSize.height > 0) {
+                builder.size(itemSize.width, minOf(itemSize.height, itemSize.width))
+            }
+            active[i] = loader.enqueue(builder.build())
+        }
+    }
+}
+
 @Composable
 private fun PawCoverPlaceholder() {
     Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color(0xFF303034)), contentAlignment = Alignment.Center) {

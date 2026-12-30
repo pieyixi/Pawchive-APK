@@ -59,6 +59,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -73,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import pw.pawchive.data.RemoteFile
 import pw.pawchive.media.reader.PreviewReaderSource as Cache
 
 private const val PAGE_GRID_COLUMNS = 3
@@ -99,13 +101,13 @@ fun ReaderThumbnailGrid(
 }
 
 @Composable
-fun ReaderThumbnail(uri: Uri?, interaction: Modifier, overlay: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = {}) {
+fun ReaderThumbnail(model: Any?, interaction: Modifier, overlay: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = {}) {
     Box(
         Modifier.aspectRatio(PageThumbnailRatio).clip(MaterialTheme.shapes.small)
             .background(MaterialTheme.colorScheme.surfaceVariant).then(interaction)
     ) {
-        if (uri != null) {
-            AsyncImage(model = uri, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        if (model != null) {
+            AsyncImage(model = model, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
         }
         overlay()
     }
@@ -120,7 +122,7 @@ fun ReaderThumbnail(uri: Uri?, interaction: Modifier, overlay: @Composable andro
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReaderPageGridSheet(
-    cache: Cache,
+    cache: Cache?,
     pageCount: Int,
     currentPage: Int,
     downloadedPages: List<Boolean>,
@@ -131,6 +133,8 @@ fun ReaderPageGridSheet(
     original: Boolean = false,
     onOriginalChange: (Boolean) -> Unit = {},
     onDownload: () -> Unit = {},
+    files: List<RemoteFile> = emptyList(),
+    localPages: List<Uri> = emptyList(),
 ) {
     val navigationBars = WindowInsets.navigationBars.asPaddingValues()
     val layoutDirection = LocalLayoutDirection.current
@@ -162,6 +166,7 @@ fun ReaderPageGridSheet(
                         downloaded = downloadedPages.getOrElse(index) { false },
                         current = index + 1 == currentPage,
                         selected = selectedPages?.contains(index + 1),
+                        directModel = localPages.getOrNull(index) ?: files.getOrNull(index)?.thumbnail,
                         onClick = { onPageSelected(index + 1) },
                     )
                 }
@@ -211,23 +216,27 @@ fun ReaderPageGridSheet(
 
 @Composable
 private fun PageThumbnail(
-    cache: Cache,
+    cache: Cache?,
     page: Int,
     downloaded: Boolean,
     current: Boolean,
     selected: Boolean?,
+    directModel: Any? = null,
     onClick: () -> Unit,
 ) {
-    // Keyed on the page having downloaded, so one that lands while the sheet is
-    // open is looked up again instead of staying blank.
-    val uri by produceState<Uri?>(null, cache, page, downloaded) {
-        value = withContext(Dispatchers.IO) { runCatching { cache.pageUri(page - 1, false) }.getOrNull() }
+    // Prefer Coil's existing memory/disk cache directly; only fall back to the reader
+    // file cache when no direct URI or thumbnail URL was supplied.
+    val model = if (directModel != null || cache == null) directModel else {
+        val uri by produceState<Uri?>(null, cache, page, downloaded) {
+            value = withContext(Dispatchers.IO) { runCatching { cache.pageUri(page - 1, false) }.getOrNull() }
+        }
+        uri
     }
 
     val shape = MaterialTheme.shapes.small
 
     ReaderThumbnail(
-        uri, if (selected == null) Modifier.clickable(onClick = onClick)
+        model, if (selected == null) Modifier.clickable(onClick = onClick)
                 else Modifier.toggleable(selected, role = Role.Checkbox) { onClick() }
                     .semantics { contentDescription = "第 ${page} 张" }
     ) {

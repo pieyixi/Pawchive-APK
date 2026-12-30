@@ -36,7 +36,7 @@ internal suspend fun decideNovelVisibility(
         return !cached.suspect to null
     }
     val full = if (post.content.isNotBlank()) post else try {
-        withTimeoutOrNull(7_000) { fetchDetail() }
+        withTimeoutOrNull(4_000) { fetchDetail() }
     } catch (_: IOException) {
         null
     } catch (_: HttpException) {
